@@ -564,6 +564,7 @@ def test_process_emails_skips_inactive_newsletter_and_does_not_revive(
     msg.set_payload("<html><body><p>Ignored</p></body></html>", "utf-8")
 
     mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.capabilities = ("IMAP4REV1", "ID")
     mock_mail.select.return_value = ("OK", [b"1"])
     mock_mail.search.return_value = ("OK", [b"1"])
     mock_mail.fetch.return_value = ("OK", [(b"1 (RFC822)", msg.as_bytes())])
@@ -573,6 +574,7 @@ def test_process_emails_skips_inactive_newsletter_and_does_not_revive(
     ):
         process_emails(db_session)
 
+    mock_mail.fetch.assert_called_once()
     assert len(get_newsletters(db_session)) == 1
     assert get_entries_by_newsletter(db_session, inactive_nl.id) == []
     mock_mail.expunge.assert_not_called()
@@ -600,6 +602,7 @@ def test_process_emails_empty_folder_auto_add_detects_archive_and_expunges(
     msg.set_payload("<html><body><p>Content</p></body></html>", "utf-8")
 
     mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.capabilities = ("IMAP4REV1", "ID")
     mock_mail.select.return_value = ("OK", [b"1"])
     mock_mail.list.return_value = (
         "OK",
