@@ -2,7 +2,7 @@
 
 import imaplib
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 
@@ -44,8 +44,40 @@ def quote_mailbox(name: str) -> str:
     return f'"{name}"'
 
 
+def _normalize_capabilities(capabilities: Iterable[str | bytes]) -> set[str]:
+    """Normalize IMAP capability tokens to uppercase strings."""
+    return {
+        capability.decode("ascii", "ignore").upper()
+        if isinstance(capability, bytes)
+        else str(capability).upper()
+        for capability in capabilities
+    }
+
+
+def _advertises_id(mail: imaplib.IMAP4_SSL) -> bool:
+    """Check for RFC 2971 ID support, re-querying after login if needed.
+
+    imaplib caches the capabilities sent before authentication; some servers
+    only advertise ID once logged in.
+    """
+    if "ID" in _normalize_capabilities(getattr(mail, "capabilities", ())):
+        return True
+    try:
+        typ, data = mail.capability()
+    except Exception as e:
+        logger.debug(f"Failed to refresh IMAP capabilities: {e}")
+        return False
+    if typ != "OK" or not data or not data[0]:
+        return False
+    return "ID" in _normalize_capabilities(data[0].split())
+
+
 def send_client_id(mail: imaplib.IMAP4_SSL) -> None:
     """Send IMAP client identity for providers that require RFC 2971 ID."""
+    if not _advertises_id(mail):
+        logger.debug("IMAP server does not advertise RFC 2971 ID, skipping")
+        return
+
     imaplib.Commands.setdefault("ID", ("AUTH", "SELECTED"))
     app_version = _get_app_version()
     try:

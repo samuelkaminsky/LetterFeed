@@ -1,9 +1,16 @@
+import imaplib
 from datetime import datetime
 from unittest.mock import ANY, MagicMock, patch
 
+import pytest
 from sqlalchemy.orm import Session
 
-from app.core.imap import _test_imap_connection, get_folders, send_client_id
+from app.core.imap import (
+    _test_imap_connection,
+    get_folders,
+    quote_mailbox,
+    send_client_id,
+)
 from app.crud.newsletters import create_newsletter
 from app.crud.settings import create_or_update_settings
 from app.schemas.newsletters import NewsletterCreate
@@ -46,6 +53,7 @@ def test_get_folders(mock_imap):
 def test_send_client_id_registers_and_sends_imap_id_command():
     """Test sending IMAP client identity for providers that require it."""
     mock_mail = MagicMock()
+    mock_mail.capabilities = ("IMAP4REV1", "ID")
     mock_mail._simple_command.return_value = ("OK", [b"ID completed"])
 
     send_client_id(mock_mail)
@@ -53,6 +61,31 @@ def test_send_client_id_registers_and_sends_imap_id_command():
     mock_mail._simple_command.assert_called_once_with(
         "ID", '("name" "LetterFeed" "version" "0.4.0" "vendor" "LetterFeed")'
     )
+
+
+def test_send_client_id_uses_capabilities_advertised_after_login():
+    """Servers that only advertise ID once authenticated still get the ID command."""
+    mock_mail = MagicMock()
+    mock_mail.capabilities = ("IMAP4REV1", "AUTH=PLAIN")
+    mock_mail.capability.return_value = ("OK", [b"IMAP4rev1 IDLE ID"])
+    mock_mail._simple_command.return_value = ("OK", [b"ID completed"])
+
+    send_client_id(mock_mail)
+
+    mock_mail._simple_command.assert_called_once_with(
+        "ID", '("name" "LetterFeed" "version" "0.4.0" "vendor" "LetterFeed")'
+    )
+
+
+def test_send_client_id_skips_servers_without_id_support():
+    """Servers that never advertise ID (e.g. Purelymail) are not sent the command."""
+    mock_mail = MagicMock()
+    mock_mail.capabilities = ("IMAP4REV1", "AUTH=PLAIN")
+    mock_mail.capability.return_value = ("OK", [b"IMAP4rev1 IDLE"])
+
+    send_client_id(mock_mail)
+
+    mock_mail._simple_command.assert_not_called()
 
 
 @patch("app.services.email_processor.imaplib.IMAP4_SSL")
@@ -78,6 +111,7 @@ def test_process_emails(mock_imap, db_session: Session):
     # Mock IMAP connection and email fetching
     mock_mail = MagicMock()
     mock_imap.return_value = mock_mail
+    mock_mail.capabilities = ("IMAP4REV1", "ID")
     mock_mail.login.return_value = ("OK", [b"Login successful"])
     mock_mail.select.return_value = ("OK", [b"1"])
     mock_mail.search.return_value = ("OK", [b"1"])
@@ -282,14 +316,27 @@ def test_process_emails_avoids_duplicates(mock_imap, db_session: Session):
 
 def test_quote_mailbox():
     """Mailbox names are quoted and escaped for the IMAP wire format."""
-    from app.core.imap import quote_mailbox
-
     assert quote_mailbox("INBOX") == '"INBOX"'
     assert quote_mailbox("Newsletter Archive") == '"Newsletter Archive"'
     # Already-quoted input is not double-quoted
     assert quote_mailbox('"Newsletter Archive"') == '"Newsletter Archive"'
     # Embedded quotes and backslashes are escaped per RFC 3501
     assert quote_mailbox('Say "hi"\\now') == '"Say \\"hi\\"\\\\now"'
+
+
+@pytest.mark.skipif(
+    not hasattr(imaplib.IMAP4, "_astring"),
+    reason="this Python's imaplib does not quote mailbox arguments itself",
+)
+@pytest.mark.parametrize(
+    "name", ["INBOX", "Newsletters/Self-Host Weekly", 'Say "hi"', "back\\slash"]
+)
+def test_quote_mailbox_is_not_double_quoted_by_imaplib(name: str):
+    """Newer imaplib releases pass our already-quoted mailbox names through unchanged."""
+    mail = imaplib.IMAP4.__new__(imaplib.IMAP4)
+    mail._encoding = "ascii"
+    quoted = quote_mailbox(name)
+    assert mail._astring(quoted) == quoted.encode("ascii")
 
 
 @patch("app.services.email_processor.imaplib.IMAP4_SSL")
