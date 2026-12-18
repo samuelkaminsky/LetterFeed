@@ -16,6 +16,30 @@ docker system prune -f || true
 docker image prune -f || true
 apt-get clean || true
 
+# Ensure a 1 GB swapfile is active so short RAM spikes (e.g. apt/dpkg) on an
+# e2-micro (1 GB RAM) don't cause page-cache thrashing or freeze the VM.
+if ! swapon --show=NAME --noheadings | grep -qx '/swapfile'; then
+  if [ ! -f /swapfile ] || [ "$(stat -c%s /swapfile 2>/dev/null || echo 0)" -lt 1073741824 ]; then
+    rm -f /swapfile
+    dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none
+    chmod 600 /swapfile
+    mkswap /swapfile
+  else
+    chmod 600 /swapfile
+  fi
+  swapon /swapfile || { mkswap /swapfile && swapon /swapfile; }
+fi
+if ! grep -qE '^/swapfile[[:space:]]' /etc/fstab; then
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+cat > /etc/sysctl.d/99-letterfeed-swap.conf <<'EOF'
+vm.swappiness=10
+vm.vfs_cache_pressure=50
+EOF
+sysctl -p /etc/sysctl.d/99-letterfeed-swap.conf >/dev/null || true
+swapon --show || true
+free -h || true
+
 # Ensure prerequisite packages are installed if missing (e.g., git for repo sync)
 if ! dpkg -s ca-certificates curl gnupg git >/dev/null 2>&1; then
   apt-get update
@@ -86,6 +110,17 @@ EOF
 Type=oneshot
 ExecStart=/bin/systemctl try-restart cloudflared.service
 EOF
+  # Keep daily apt / unattended-upgrades low priority so they cannot starve
+  # LetterFeed or cloudflared on an e2-micro's shared CPU and disk I/O.
+  for unit in apt-daily.service apt-daily-upgrade.service; do
+    mkdir -p "/etc/systemd/system/${unit}.d"
+    cat > "/etc/systemd/system/${unit}.d/throttle.conf" <<'EOF'
+[Service]
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=30%
+EOF
+  done
   systemctl daemon-reload
   systemctl enable --now cloudflared-restart.path || true
 else
