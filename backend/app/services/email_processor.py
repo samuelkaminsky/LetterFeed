@@ -669,7 +669,11 @@ def process_emails(db: Session) -> None:
                     batch_ids = email_ids[
                         batch_start : batch_start + _HEADER_FETCH_BATCH_SIZE
                     ]
-                    headers_by_id = _fetch_email_headers_batch(mail, batch_ids)
+                    headers_by_id = (
+                        _fetch_email_headers_batch(mail, batch_ids)
+                        if len(batch_ids) > 1
+                        else {}
+                    )
                     for num in batch_ids:
                         header_msg = headers_by_id.get(_normalize_email_id(num))
                         if _process_single_email(
