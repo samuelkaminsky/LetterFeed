@@ -1,11 +1,13 @@
 import email
 import fnmatch
 import imaplib
+import re
 import smtplib
 import threading
 from datetime import UTC, datetime
 from email.header import decode_header, make_header
 from email.message import EmailMessage, Message
+from email.parser import BytesHeaderParser
 
 from bs4 import BeautifulSoup
 from readability import Document
@@ -31,6 +33,11 @@ from app.schemas.settings import Settings
 from app.services.feed_generator import generate_feed, generate_master_feed
 
 logger = get_logger(__name__)
+
+_HEADER_FETCH_SPEC = "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+_FULL_BODY_FETCH_SPEC = "(BODY.PEEK[])"
+_HEADER_FETCH_BATCH_SIZE = 100
+_SEQ_NUM_RE = re.compile(rb"^\s*(\d+)\b")
 
 
 def _is_configured(settings: Settings | None) -> bool:
@@ -132,13 +139,101 @@ def _find_archive_folder(mail: imaplib.IMAP4_SSL) -> str | None:
     return None
 
 
-def _fetch_unread_email_ids(mail: imaplib.IMAP4_SSL) -> list[str]:
+def _fetch_unread_email_ids(mail: imaplib.IMAP4_SSL) -> list[bytes]:
     """Fetch IDs of unread emails."""
     status, messages = mail.search(None, "(UNSEEN)")
     if status != "OK":
         logger.error(f"Failed to search for unseen emails, status: {status}")
         return []
+    if not messages or not messages[0]:
+        return []
     return messages[0].split()
+
+
+def _normalize_email_id(num: str | bytes) -> bytes:
+    """Normalize an IMAP sequence ID to ASCII bytes."""
+    return num if isinstance(num, bytes) else num.encode("ascii")
+
+
+def _extract_single_fetch_payload(data: list[object] | None) -> bytes | None:
+    """Return the first raw byte payload from an IMAP FETCH response."""
+    if not data:
+        return None
+    for item in data:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
+            return item[1]
+    return None
+
+
+def _fetch_email_headers(mail: imaplib.IMAP4_SSL, num: str | bytes) -> Message | None:
+    """Fetch and parse identifying headers for a single email."""
+    status, data = mail.fetch(num, _HEADER_FETCH_SPEC)
+    payload = _extract_single_fetch_payload(data)
+    if status != "OK" or payload is None:
+        logger.warning(
+            f"Failed to fetch headers for email with id={num} or response data is invalid"
+        )
+        return None
+    return BytesHeaderParser().parsebytes(payload)
+
+
+def _fetch_email_headers_batch(
+    mail: imaplib.IMAP4_SSL, email_ids: list[bytes]
+) -> dict[bytes, Message]:
+    """Fetch and parse identifying headers for a batch of emails."""
+    if not email_ids:
+        return {}
+
+    normalized_ids = [_normalize_email_id(num) for num in email_ids]
+    sequence_set = b",".join(normalized_ids)
+    try:
+        status, data = mail.fetch(sequence_set, _HEADER_FETCH_SPEC)
+    except (imaplib.IMAP4.abort, OSError):
+        raise
+    except Exception as e:
+        logger.warning(
+            f"Batch header fetch failed for {len(normalized_ids)} emails, falling back to single fetch: {e}"
+        )
+        return {}
+
+    if status != "OK" or not data:
+        logger.warning(
+            f"Batch header fetch returned status={status} for {len(normalized_ids)} emails, falling back to single fetch."
+        )
+        return {}
+
+    header_parser = BytesHeaderParser()
+    headers_by_id: dict[bytes, Message] = {}
+    for item in data:
+        if not (
+            isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes)
+        ):
+            continue
+        meta, raw_headers = item[0], item[1]
+        seq_id: bytes | None = None
+        if isinstance(meta, bytes):
+            match = _SEQ_NUM_RE.match(meta)
+            if match:
+                seq_id = match.group(1)
+        elif meta is None and len(normalized_ids) == 1:
+            seq_id = normalized_ids[0]
+
+        if seq_id is not None:
+            headers_by_id[seq_id] = header_parser.parsebytes(raw_headers)
+
+    return headers_by_id
+
+
+def _fetch_full_email(mail: imaplib.IMAP4_SSL, num: str | bytes) -> Message | None:
+    """Fetch and parse the full MIME message for a single email."""
+    status, data = mail.fetch(num, _FULL_BODY_FETCH_SPEC)
+    payload = _extract_single_fetch_payload(data)
+    if status != "OK" or payload is None:
+        logger.warning(
+            f"Failed to fetch email with id={num} or response data is invalid"
+        )
+        return None
+    return email.message_from_bytes(payload)
 
 
 def _get_email_body(msg: Message) -> str:
@@ -302,32 +397,30 @@ def _process_single_email(
     sender_map: dict[str, list[Newsletter]],
     settings: Settings,
     detected_archive: str | None = None,
+    header_msg: Message | None = None,
 ) -> bool:
     r"""Process a single email message, returning True if flagged \Deleted."""
     try:
-        status, data = mail.fetch(num, "(BODY.PEEK[])")
-        if (
-            status != "OK"
-            or not data
-            or not isinstance(data[0], tuple)
-            or len(data[0]) < 2
-            or data[0][1] is None
-        ):
-            logger.warning(
-                f"Failed to fetch email with id={num} or response data is invalid"
-            )
+        if header_msg is None:
+            header_msg = _fetch_email_headers(mail, num)
+        if header_msg is None:
             return False
 
-        msg = email.message_from_bytes(data[0][1])
         # Email addresses are matched case-insensitively: senders frequently
         # vary the case of the domain (and occasionally the local part).
-        sender = email.utils.parseaddr(msg.get("From") or "")[1].lower()
-        message_id = msg.get("Message-ID")
-        raw_subject = msg.get("Subject") or "(No Subject)"
+        sender = email.utils.parseaddr(header_msg.get("From") or "")[1].lower()
+        message_id = header_msg.get("Message-ID")
+        raw_subject = header_msg.get("Subject") or "(No Subject)"
 
         if not message_id:
             logger.warning(
                 f"Email from {sender} with subject '{raw_subject}' has no Message-ID, skipping."
+            )
+            return False
+
+        if not sender:
+            logger.warning(
+                f"Email id={num} with Message-ID {message_id} has no sender address, skipping."
             )
             return False
 
@@ -344,7 +437,7 @@ def _process_single_email(
             newsletters = [newsletters]
 
         if not newsletters and settings.auto_add_new_senders:
-            new_nl = _auto_add_newsletter(db, sender, msg, settings)
+            new_nl = _auto_add_newsletter(db, sender, header_msg, settings)
             if new_nl:
                 newsletters = [new_nl]
                 sender_map[sender] = [new_nl]
@@ -353,26 +446,13 @@ def _process_single_email(
             return False
 
         logger.debug(f"Processing email from {sender} with subject '{raw_subject}'")
-        subject = str(make_header(decode_header(raw_subject)))
-        body = _get_email_body(msg)
-        date_str = msg["Date"]
 
-        received_at = None
-        if date_str:
-            try:
-                received_at = email.utils.parsedate_to_datetime(date_str)
-            except Exception as e:
-                logger.warning(
-                    f"Failed to parse email date '{date_str}': {e}. Falling back to current UTC time."
-                )
-                received_at = datetime.now(UTC)
-
-        # Distribute email to all matching newsletters
+        # Check which newsletters still need this message before fetching the full body.
         any_success = False
         move_folder = None
+        pending_newsletters: list[Newsletter] = []
 
         for newsletter in newsletters:
-            # Check if the email was already successfully processed for this newsletter
             already_processed = (
                 get_entry_by_message_id(db, message_id, newsletter.id) is not None
             )
@@ -383,6 +463,31 @@ def _process_single_email(
                 )
                 any_success = True
             else:
+                pending_newsletters.append(newsletter)
+
+            if not move_folder:
+                move_folder = newsletter.move_to_folder
+
+        if pending_newsletters:
+            msg = _fetch_full_email(mail, num)
+            if msg is None:
+                return False
+
+            subject = str(make_header(decode_header(msg.get("Subject") or raw_subject)))
+            body = _get_email_body(msg)
+            date_str = msg["Date"]
+
+            received_at = None
+            if date_str:
+                try:
+                    received_at = email.utils.parsedate_to_datetime(date_str)
+                except Exception as e:
+                    logger.warning(
+                        f"Failed to parse email date '{date_str}': {e}. Falling back to current UTC time."
+                    )
+                    received_at = datetime.now(UTC)
+
+            for newsletter in pending_newsletters:
                 # Prepare and sanitize entry body once before persistence
                 entry_body = body
                 if newsletter.extract_content:
@@ -417,9 +522,6 @@ def _process_single_email(
                     logger.error(
                         f"Failed to create entry for newsletter '{newsletter.name}' from sender {sender}."
                     )
-
-            if not move_folder:
-                move_folder = newsletter.move_to_folder
 
         if not any_success:
             logger.error(
@@ -563,11 +665,23 @@ def process_emails(db: Session) -> None:
                     f"Found {len(email_ids)} unseen emails in folder '{search_folder}'."
                 )
                 any_deleted = False
-                for num in email_ids:
-                    if _process_single_email(
-                        num, mail, db, sender_map, settings, detected_archive
-                    ):
-                        any_deleted = True
+                for batch_start in range(0, len(email_ids), _HEADER_FETCH_BATCH_SIZE):
+                    batch_ids = email_ids[
+                        batch_start : batch_start + _HEADER_FETCH_BATCH_SIZE
+                    ]
+                    headers_by_id = _fetch_email_headers_batch(mail, batch_ids)
+                    for num in batch_ids:
+                        header_msg = headers_by_id.get(_normalize_email_id(num))
+                        if _process_single_email(
+                            num,
+                            mail,
+                            db,
+                            sender_map,
+                            settings,
+                            detected_archive,
+                            header_msg=header_msg,
+                        ):
+                            any_deleted = True
 
                 if any_deleted:
                     logger.info(f"Expunging deleted emails from '{search_folder}'")
