@@ -1,6 +1,6 @@
 import imaplib
 from datetime import datetime
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 from sqlalchemy.orm import Session
@@ -130,7 +130,10 @@ def test_process_emails(mock_imap, db_session: Session):
     )
     mock_mail.select.assert_called_once_with('"INBOX"')
     mock_mail.search.assert_called_once_with(None, "(UNSEEN)")
-    mock_mail.fetch.assert_called_once_with(b"1", "(BODY.PEEK[])")
+    assert mock_mail.fetch.call_args_list == [
+        call(b"1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"),
+        call(b"1", "(BODY.PEEK[])"),
+    ]
     mock_mail.store.assert_any_call(b"1", "+FLAGS", "\\Seen")
     mock_mail.copy.assert_called_once_with(b"1", '"Processed"')
     mock_mail.store.assert_any_call(b"1", "+FLAGS", "\\Deleted")
@@ -306,7 +309,10 @@ def test_process_emails_avoids_duplicates(mock_imap, db_session: Session):
 
     process_emails(db_session)
 
-    # Verify that no new entry was created
+    # Verify that no new entry was created and only headers were fetched
+    mock_mail.fetch.assert_called_once_with(
+        b"1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+    )
     from app.crud.entries import get_entries_by_newsletter
 
     entries = get_entries_by_newsletter(db_session, newsletter.id)

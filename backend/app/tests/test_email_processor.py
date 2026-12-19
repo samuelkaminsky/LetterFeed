@@ -1,6 +1,6 @@
 import imaplib
 from email.message import Message
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
@@ -405,7 +405,10 @@ def test_process_single_email_already_processed_still_archived(db_session: Sessi
         _process_single_email("1", mock_mail, db_session, sender_map, settings)
 
     # 3. ASSERT
-    # Should skip DB entry creation
+    # Should fetch headers only and skip DB entry creation
+    mock_mail.fetch.assert_called_once_with(
+        "1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+    )
     mock_create_entry.assert_not_called()
     # But should still mark as read and archive/move
     mock_mail.store.assert_any_call("1", "+FLAGS", "\\Seen")
@@ -685,3 +688,432 @@ def test_imap_process_endpoint_returns_generic_500_on_unexpected_error(
     assert response.status_code == 500
     assert response.json()["detail"] == "Internal server error during email processing."
     assert "sensitive-credential-leak" not in response.text
+
+
+def test_process_single_email_skips_body_fetch_for_unmatched_sender(
+    db_session: Session,
+):
+    """Unmatched senders only trigger a header fetch and never download the body."""
+    settings = create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.test.com",
+            imap_username="test",
+            imap_password="password",
+        ),
+    )
+    newsletter = create_newsletter(
+        db_session,
+        NewsletterCreate(name="Subscribed NL", sender_emails=["sub@example.com"]),
+    )
+
+    msg = Message()
+    msg["From"] = "other@example.com"
+    msg["Subject"] = "Not A Newsletter"
+    msg["Message-ID"] = "<unmatched-msg-1>"
+    msg.set_payload("<html><body><p>Huge Attachment</p></body></html>", "utf-8")
+
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.fetch.return_value = ("OK", [(b"1 (RFC822)", msg.as_bytes())])
+
+    deleted = _process_single_email(
+        "1",
+        mock_mail,
+        db_session,
+        {"sub@example.com": [newsletter]},
+        settings,
+    )
+
+    assert deleted is False
+    mock_mail.fetch.assert_called_once_with(
+        "1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+    )
+    mock_mail.store.assert_not_called()
+    mock_mail.copy.assert_not_called()
+
+
+def test_process_single_email_skips_body_fetch_when_missing_message_id(
+    db_session: Session,
+):
+    """Emails without a Message-ID are skipped after inspecting headers only."""
+    settings = create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.test.com",
+            imap_username="test",
+            imap_password="password",
+        ),
+    )
+    newsletter = create_newsletter(
+        db_session,
+        NewsletterCreate(name="Subscribed NL", sender_emails=["sub@example.com"]),
+    )
+
+    msg = Message()
+    msg["From"] = "sub@example.com"
+    msg["Subject"] = "Missing Message-ID"
+    msg.set_payload("<html><body><p>Body</p></body></html>", "utf-8")
+
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.fetch.return_value = ("OK", [(b"1 (RFC822)", msg.as_bytes())])
+
+    deleted = _process_single_email(
+        "1",
+        mock_mail,
+        db_session,
+        {"sub@example.com": [newsletter]},
+        settings,
+    )
+
+    assert deleted is False
+    mock_mail.fetch.assert_called_once_with(
+        "1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+    )
+    assert get_entries_by_newsletter(db_session, newsletter.id) == []
+
+
+def test_process_single_email_does_not_archive_when_full_body_fetch_fails(
+    db_session: Session,
+):
+    """A failed full body fetch leaves the email untouched instead of archiving it."""
+    settings = create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.test.com",
+            imap_username="test",
+            imap_password="password",
+            move_to_folder="Archive",
+            mark_as_read=True,
+        ),
+    )
+    newsletter = create_newsletter(
+        db_session,
+        NewsletterCreate(name="Subscribed NL", sender_emails=["sub@example.com"]),
+    )
+
+    header_bytes = (
+        b"From: sub@example.com\r\n"
+        b"Subject: Will Fail Body Fetch\r\n"
+        b"Message-ID: <fail-body-1>\r\n\r\n"
+    )
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.fetch.side_effect = [
+        ("OK", [(b"1 (BODY[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])", header_bytes)]),
+        ("NO", []),
+    ]
+
+    deleted = _process_single_email(
+        "1",
+        mock_mail,
+        db_session,
+        {"sub@example.com": [newsletter]},
+        settings,
+    )
+
+    assert deleted is False
+    assert mock_mail.fetch.call_args_list == [
+        call("1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"),
+        call("1", "(BODY.PEEK[])"),
+    ]
+    assert get_entries_by_newsletter(db_session, newsletter.id) == []
+    mock_mail.store.assert_not_called()
+    mock_mail.copy.assert_not_called()
+
+
+def test_process_emails_batches_header_fetch_and_only_downloads_matching_new_bodies(
+    db_session: Session,
+):
+    """process_emails batches headers and downloads bodies only for new matching mail."""
+    from app.crud.entries import create_entry
+    from app.schemas.entries import EntryCreate
+
+    create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.test.com",
+            imap_username="test",
+            imap_password="password",
+            move_to_folder="Archive",
+            mark_as_read=True,
+        ),
+    )
+    newsletter = create_newsletter(
+        db_session,
+        NewsletterCreate(name="Batch NL", sender_emails=["news@example.com"]),
+    )
+    create_entry(
+        db_session,
+        EntryCreate(
+            subject="Old Issue",
+            body="<p>Old</p>",
+            message_id="<dup-msg-2>",
+        ),
+        newsletter.id,
+    )
+
+    header_1 = (
+        b"From: spam@other.com\r\n"
+        b"Subject: Unmatched\r\n"
+        b"Message-ID: <unmatched-1>\r\n\r\n"
+    )
+    header_2 = (
+        b"From: news@example.com\r\n"
+        b"Subject: Old Issue\r\n"
+        b"Message-ID: <dup-msg-2>\r\n\r\n"
+    )
+    header_3 = (
+        b"From: news@example.com\r\n"
+        b"Subject: New Issue\r\n"
+        b"Message-ID: <new-msg-3>\r\n\r\n"
+    )
+    full_body_3 = (
+        b"From: news@example.com\r\n"
+        b"Subject: New Issue\r\n"
+        b"Message-ID: <new-msg-3>\r\n\r\n"
+        b"<p>Fresh Content</p>"
+    )
+
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.capabilities = ("IMAP4REV1", "ID")
+    mock_mail.select.return_value = ("OK", [b"3"])
+    mock_mail.search.return_value = ("OK", [b"1 2 3"])
+    mock_mail.copy.return_value = ("OK", [b"[COPYUID 1 1 1]"])
+
+    def fake_fetch(seq_set, spec):
+        if seq_set == b"1,2,3" and "HEADER.FIELDS" in spec:
+            return (
+                "OK",
+                [
+                    (
+                        b"1 (BODY[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)] {75}",
+                        header_1,
+                    ),
+                    b")",
+                    (
+                        b"2 (BODY[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)] {75}",
+                        header_2,
+                    ),
+                    b")",
+                    (
+                        b"3 (BODY[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)] {75}",
+                        header_3,
+                    ),
+                    b")",
+                ],
+            )
+        if seq_set == b"3" and spec == "(BODY.PEEK[])":
+            return ("OK", [(b"3 (BODY[] {100}", full_body_3)])
+        raise AssertionError(f"Unexpected fetch call: {seq_set!r}, {spec!r}")
+
+    mock_mail.fetch.side_effect = fake_fetch
+
+    with patch(
+        "app.services.email_processor.imaplib.IMAP4_SSL", return_value=mock_mail
+    ):
+        process_emails(db_session)
+
+    assert mock_mail.fetch.call_args_list == [
+        call(b"1,2,3", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"),
+        call(b"3", "(BODY.PEEK[])"),
+    ]
+    entries = get_entries_by_newsletter(db_session, newsletter.id)
+    assert {e.message_id for e in entries} == {"<dup-msg-2>", "<new-msg-3>"}
+    assert mock_mail.copy.call_args_list == [
+        call(b"2", '"Archive"'),
+        call(b"3", '"Archive"'),
+    ]
+    mock_mail.expunge.assert_called_once()
+
+
+def test_process_emails_chunks_large_header_batches(db_session: Session):
+    """Header fetches are chunked to _HEADER_FETCH_BATCH_SIZE."""
+    create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.test.com",
+            imap_username="test",
+            imap_password="password",
+            move_to_folder="Archive",
+        ),
+    )
+    create_newsletter(
+        db_session,
+        NewsletterCreate(name="Chunk NL", sender_emails=["news@example.com"]),
+    )
+
+    def make_header(idx: bytes) -> bytes:
+        return (
+            b"From: unmatched@example.org\r\n"
+            b"Subject: Skip\r\n"
+            b"Message-ID: <skip-" + idx + b">\r\n\r\n"
+        )
+
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.capabilities = ("IMAP4REV1", "ID")
+    mock_mail.select.return_value = ("OK", [b"5"])
+    mock_mail.search.return_value = ("OK", [b"1 2 3 4 5"])
+
+    def fake_fetch(seq_set, spec):
+        assert "HEADER.FIELDS" in spec
+        return (
+            "OK",
+            [
+                (
+                    seq + b" (BODY[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)]",
+                    make_header(seq),
+                )
+                for seq in seq_set.split(b",")
+            ],
+        )
+
+    mock_mail.fetch.side_effect = fake_fetch
+
+    with (
+        patch("app.services.email_processor._HEADER_FETCH_BATCH_SIZE", 2),
+        patch("app.services.email_processor.imaplib.IMAP4_SSL", return_value=mock_mail),
+    ):
+        process_emails(db_session)
+
+    header_spec = "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+    assert mock_mail.fetch.call_args_list == [
+        call(b"1,2", header_spec),
+        call(b"3,4", header_spec),
+        call(b"5", header_spec),
+    ]
+
+
+def test_process_emails_falls_back_to_single_fetch_when_batch_header_fetch_fails(
+    db_session: Session,
+):
+    """If batch header fetch returns non-OK, per-email header fetch still ingests mail."""
+    create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.test.com",
+            imap_username="test",
+            imap_password="password",
+            move_to_folder="Archive",
+        ),
+    )
+    newsletter = create_newsletter(
+        db_session,
+        NewsletterCreate(name="Fallback NL", sender_emails=["news@example.com"]),
+    )
+
+    msg_1_bytes = (
+        b"From: news@example.com\r\n"
+        b"Subject: Recovered\r\n"
+        b"Message-ID: <recovered-1>\r\n\r\n"
+        b"<p>Recovered Body</p>"
+    )
+    header_2_bytes = (
+        b"From: other@example.org\r\n"
+        b"Subject: Unmatched\r\n"
+        b"Message-ID: <unmatched-2>\r\n\r\n"
+    )
+    header_spec = "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.capabilities = ("IMAP4REV1", "ID")
+    mock_mail.select.return_value = ("OK", [b"2"])
+    mock_mail.search.return_value = ("OK", [b"1 2"])
+    mock_mail.copy.return_value = ("OK", [b"[COPYUID 1 1 1]"])
+    mock_mail.fetch.side_effect = [
+        ("NO", [b"Batch error"]),
+        ("OK", [(b"1 (BODY[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])", msg_1_bytes)]),
+        ("OK", [(b"1 (BODY[] {100})", msg_1_bytes)]),
+        (
+            "OK",
+            [(b"2 (BODY[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])", header_2_bytes)],
+        ),
+    ]
+
+    with patch(
+        "app.services.email_processor.imaplib.IMAP4_SSL", return_value=mock_mail
+    ):
+        process_emails(db_session)
+
+    assert mock_mail.fetch.call_args_list == [
+        call(b"1,2", header_spec),
+        call(b"1", header_spec),
+        call(b"1", "(BODY.PEEK[])"),
+        call(b"2", header_spec),
+    ]
+    entries = get_entries_by_newsletter(db_session, newsletter.id)
+    assert len(entries) == 1
+    assert entries[0].message_id == "<recovered-1>"
+    assert entries[0].subject == "Recovered"
+    mock_mail.copy.assert_called_once_with(b"1", '"Archive"')
+    mock_mail.expunge.assert_called_once()
+
+
+def test_process_emails_single_email_header_failure_does_not_retry(
+    db_session: Session,
+):
+    """A failed header fetch for a single-email batch is not retried redundantly."""
+    create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.test.com",
+            imap_username="test",
+            imap_password="password",
+            move_to_folder="Archive",
+        ),
+    )
+    newsletter = create_newsletter(
+        db_session,
+        NewsletterCreate(name="Single Fail NL", sender_emails=["news@example.com"]),
+    )
+
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.capabilities = ("IMAP4REV1", "ID")
+    mock_mail.select.return_value = ("OK", [b"1"])
+    mock_mail.search.return_value = ("OK", [b"1"])
+    mock_mail.fetch.return_value = ("NO", [b"Fetch error"])
+
+    with patch(
+        "app.services.email_processor.imaplib.IMAP4_SSL", return_value=mock_mail
+    ):
+        process_emails(db_session)
+
+    mock_mail.fetch.assert_called_once_with(
+        b"1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+    )
+    assert get_entries_by_newsletter(db_session, newsletter.id) == []
+
+
+def test_process_single_email_skips_body_fetch_when_missing_sender(
+    db_session: Session,
+):
+    """Emails with a Message-ID but no From header are skipped after inspecting headers."""
+    settings = create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.test.com",
+            imap_username="test",
+            imap_password="password",
+            auto_add_new_senders=True,
+        ),
+    )
+
+    msg = Message()
+    msg["Subject"] = "Missing From"
+    msg["Message-ID"] = "<missing-from-1>"
+    msg.set_payload("<html><body><p>Body</p></body></html>", "utf-8")
+
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.fetch.return_value = ("OK", [(b"1 (RFC822)", msg.as_bytes())])
+
+    deleted = _process_single_email(
+        "1",
+        mock_mail,
+        db_session,
+        {},
+        settings,
+    )
+
+    assert deleted is False
+    mock_mail.fetch.assert_called_once_with(
+        "1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+    )
+    assert get_newsletters(db_session) == []
