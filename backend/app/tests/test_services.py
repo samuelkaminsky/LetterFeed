@@ -267,7 +267,14 @@ def test_generate_rss_feed_and_master_feed(db_session: Session):
     nl_item = nl_channel.find("item")
     assert nl_item is not None
     assert nl_item.findtext("title") == "RSS Entry"
-    assert nl_item.findtext("description") == "<p>RSS body</p>"
+    assert nl_item.findtext("description") == "RSS body"
+    assert (
+        nl_item.findtext(
+            "content:encoded",
+            namespaces={"content": "http://purl.org/rss/1.0/modules/content/"},
+        )
+        == "<p>RSS body</p>"
+    )
     guid = nl_item.find("guid")
     assert guid is not None
     assert guid.get("isPermaLink") == "false"
