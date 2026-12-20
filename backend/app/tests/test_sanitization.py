@@ -1,4 +1,12 @@
-from app.core.sanitization import format_plain_text_as_html, sanitize_html
+from email.message import EmailMessage
+
+from app.core.sanitization import (
+    clean_tracking_params,
+    extract_canonical_url,
+    format_plain_text_as_html,
+    html_to_plain_summary,
+    sanitize_html,
+)
 
 
 def test_sanitize_html_preserves_rich_safe_tags_and_table_attrs():
@@ -130,3 +138,174 @@ def test_format_plain_text_as_html():
         "<p>Second para<br>Line B</p>"
         "<p>Third!</p>"
     )
+
+
+def test_clean_tracking_params_removes_all_known_trackers_case_insensitively():
+    url = (
+        "https://example.com/post?id=42&UTM_SOURCE=nl&utm_medium=email&utm_custom=1"
+        "&fbclid=fb&GCLID=gc&dclid=dc&gbraid=gb&wbraid=wb&mc_cid=mc1&mc_eid=mc2"
+        "&mkt_tok=mt&oly_enc_id=oe&oly_anon_id=oa&_hsenc=he&_hsmi=hm&vero_id=vr"
+        "&igshid=ig&s_cid=sc&empty=&page=2&page=3#comments"
+    )
+    assert (
+        clean_tracking_params(url)
+        == "https://example.com/post?id=42&empty=&page=2&page=3#comments"
+    )
+    assert (
+        clean_tracking_params("http://example.com/only?utm_campaign=launch")
+        == "http://example.com/only"
+    )
+
+
+def test_clean_tracking_params_preserves_legitimate_and_non_http_urls():
+    clean_url = "https://example.com/read?sort=desc&flag=&topic=tech#top"
+    assert clean_tracking_params(clean_url) == clean_url
+
+    for non_http in (
+        "",
+        "mailto:hi@example.com?utm_source=x",
+        "javascript:void(0)",
+        "/relative/path?utm_source=x",
+        "#section",
+        "http://[invalid",
+    ):
+        assert clean_tracking_params(non_http) == non_http
+
+
+def test_extract_canonical_url_from_headers_priority_and_message():
+    headers = {
+        "list-archive": "<https://example.com/archive/list?utm_source=x>",
+        "ARCHIVED-AT": " <https://example.com/archive/issue-1?fbclid=123&id=7> ",
+    }
+    assert (
+        extract_canonical_url("<p>body</p>", headers=headers)
+        == "https://example.com/archive/issue-1?id=7"
+    )
+
+    msg = EmailMessage()
+    msg["Archived-At"] = "<mailto:archive@example.com>"
+    msg["List-Archive"] = (
+        "<mailto:list@example.com>, <https://example.com/unsubscribe?id=1>, "
+        "<https://example.com/issues/99?utm_medium=email>"
+    )
+    assert extract_canonical_url(None, headers=msg) == "https://example.com/issues/99"
+
+
+def test_extract_canonical_url_from_anchor_phrases_and_rejections():
+    html_with_phrases = (
+        '<p><a href="#top">View in browser</a></p>'
+        '<p><a href="mailto:test@example.com">View online</a></p>'
+        '<p><a href="javascript:alert(1)">Read online</a></p>'
+        '<p><a href="https://example.com/unsubscribe?token=1">Web version</a></p>'
+        f'<p><a href="https://example.com/{"a" * 2050}">View post</a></p>'
+        '<p><a href="https://example.com/posts/42?utm_source=nl&ref=ok">'
+        "  Read\u200b this   online \u00a0 → </a></p>"
+    )
+    assert (
+        extract_canonical_url(html_with_phrases)
+        == "https://example.com/posts/42?ref=ok"
+    )
+
+    unrelated_html = (
+        '<p><a href="https://example.com/books">Learn to read online books</a></p>'
+        '<p><a href="/relative">View in browser</a></p>'
+    )
+    assert extract_canonical_url(unrelated_html) is None
+    assert extract_canonical_url(None) is None
+
+
+def test_extract_canonical_url_supports_expected_web_phrases():
+    for phrase in (
+        "View in browser",
+        "View this email in your browser",
+        "View online",
+        "Read online",
+        "Read in browser",
+        "Read on the web",
+        "Open in browser",
+        "View on web",
+        "Web version",
+        "View post",
+        "Read this online",
+    ):
+        html_doc = f'<a href="https://news.example.com/post">{phrase}</a>'
+        assert extract_canonical_url(html_doc) == "https://news.example.com/post"
+
+
+def test_sanitize_html_decomposes_hidden_preheaders_and_preserves_visible_styles():
+    raw_html = (
+        '<div style="display: none; color: #fff">Hidden display</div>'
+        '<span style="VISIBILITY: HIDDEN">Hidden visibility</span>'
+        '<p style="opacity: 0">Hidden opacity int</p>'
+        '<p style="opacity: 0.00; color: red">Hidden opacity float</p>'
+        '<div style="max-height: 0px; overflow: hidden">Hidden max-height px</div>'
+        '<div style="max-height: 0em">Hidden max-height em</div>'
+        '<div style="max-height: 0rem">Hidden max-height rem</div>'
+        '<div style="max-height: 0%">Hidden max-height pct</div>'
+        '<td style="font-size: 0">Hidden font unitless</td>'
+        '<span style="font-size: 0px !important">Hidden font px</span>'
+        '<div style="display: none"><span style="display: none">Nested hidden</span></div>'
+        '<div style="opacity: 0.5">Keep opacity 0.5</div>'
+        '<p style="font-size: 0.9rem">Keep font 0.9rem</p>'
+        '<p style="font-size: 0.875rem">Keep font 0.875rem</p>'
+        '<div style="max-height: 0.5em">Keep max-height 0.5em</div>'
+        '<div style="max-height: 0.5rem">Keep max-height 0.5rem</div>'
+        '<p style="min-font-size: 0px">Keep non-matching prop</p>'
+    )
+    cleaned = sanitize_html(raw_html)
+
+    assert "Hidden " not in cleaned
+    assert "Nested hidden" not in cleaned
+    assert "Keep opacity 0.5" in cleaned
+    assert "Keep font 0.9rem" in cleaned
+    assert "Keep font 0.875rem" in cleaned
+    assert "Keep max-height 0.5em" in cleaned
+    assert "Keep max-height 0.5rem" in cleaned
+    assert "Keep non-matching prop" in cleaned
+    assert "style=" not in cleaned.lower()
+
+
+def test_sanitize_html_strips_spacers_and_cleans_anchor_hrefs():
+    raw_html = (
+        "<p>Hello\u200b\u200c\u200d\u2060\ufeff\u034f\u00adworld</p>"
+        "<p>Alpha&nbsp; &nbsp; &nbsp; &nbsp;Beta</p>"
+        "<p>One\u00a0Two\u00a0\u00a0Three Four</p>"
+        "<pre><code>keep\u200bhere\u00a0\u00a0\u00a0\u00a0end</code></pre>"
+        '<p><a href="https://example.com/story?utm_source=nl&id=9&gclid=xyz#s1">Read</a></p>'
+    )
+    cleaned = sanitize_html(raw_html)
+
+    assert "<p>Helloworld</p>" in cleaned
+    assert "<p>Alpha Beta</p>" in cleaned
+    assert "<p>One&nbsp;Two&nbsp;&nbsp;Three Four</p>" in cleaned
+    assert (
+        "<pre><code>keep\u200bhere&nbsp;&nbsp;&nbsp;&nbsp;end</code></pre>" in cleaned
+    )
+    assert 'href="https://example.com/story?id=9#s1"' in cleaned
+    assert "utm_source" not in cleaned
+    assert "gclid" not in cleaned
+
+
+def test_html_to_plain_summary():
+    assert html_to_plain_summary("") == ""
+    assert html_to_plain_summary("<p>Hello</p>", max_length=0) == ""
+
+    rich = (
+        "<style>.x{color:red}</style><script>bad()</script>"
+        "<p>First\u200b paragraph.</p><p>Second\u00a0\u00a0\u00a0\u00a0paragraph.</p>"
+    )
+    assert html_to_plain_summary(rich) == "First paragraph. Second paragraph."
+
+    assert (
+        html_to_plain_summary("<p>alpha beta gamma delta</p>", max_length=13)
+        == "alpha beta..."
+    )
+    assert (
+        html_to_plain_summary("<p>alpha beta gamma delta</p>", max_length=12)
+        == "alpha..."
+    )
+    assert (
+        html_to_plain_summary("<p>supercalifragilistic</p>", max_length=10)
+        == "superca..."
+    )
+    assert html_to_plain_summary("<p>abcdef</p>", max_length=3) == "abc"

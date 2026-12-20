@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import is_auth_enabled
 from app.core.config import settings
+from app.core.sanitization import html_to_plain_summary
 from app.crud.entries import (
     get_all_entries,
     get_entries_by_newsletter,
@@ -108,6 +109,47 @@ def _entry_title(entry: Entry, is_master_feed: bool) -> str:
     )
 
 
+def _parse_newsletter_tags(raw_tags: str | None) -> list[str]:
+    """Split, strip, and case-insensitively deduplicate comma-separated tags."""
+    if not raw_tags:
+        return []
+    seen: set[str] = set()
+    tags: list[str] = []
+    for part in raw_tags.split(","):
+        tag = part.strip()
+        lowered = tag.lower()
+        if tag and lowered not in seen:
+            seen.add(lowered)
+            tags.append(tag)
+    return tags
+
+
+def _entry_url(entry: Entry) -> str | None:
+    """Return the entry's canonical HTTP(S) URL when present and valid."""
+    raw_url: object = getattr(entry, "url", None)
+    if isinstance(raw_url, str) and raw_url.startswith(("http://", "https://")):
+        return raw_url
+    return None
+
+
+def _entry_newsletter_name(entry: Entry) -> str | None:
+    """Return the entry's newsletter name when present and non-empty."""
+    newsletter: object = getattr(entry, "newsletter", None)
+    name: object = getattr(newsletter, "name", None) if newsletter is not None else None
+    if isinstance(name, str) and name.strip():
+        return name
+    return None
+
+
+def _entry_tags(entry: Entry) -> list[str]:
+    """Return deduplicated tags from the entry's associated newsletter."""
+    newsletter: object = getattr(entry, "newsletter", None)
+    raw_tags: object = (
+        getattr(newsletter, "tags", None) if newsletter is not None else None
+    )
+    return _parse_newsletter_tags(raw_tags if isinstance(raw_tags, str) else None)
+
+
 def _create_feed_generator(
     feed_id: str,
     title: str,
@@ -121,6 +163,7 @@ def _create_feed_generator(
     icon_url = f"{url}/favicon.ico"
 
     fg = FeedGenerator()
+    fg.load_extension("dc")
     fg.id(feed_id)
     fg.title(title)
     fg.logo(logo_url)
@@ -141,7 +184,22 @@ def _add_entries_to_feed(
         fe.id(entry_id)
         fe.guid(entry_id, permalink=False)
         fe.title(_entry_title(entry, is_master_feed))
-        fe.content(entry.body or "", type="html")
+
+        newsletter_name = _entry_newsletter_name(entry)
+        if newsletter_name is not None:
+            fe.author({"name": newsletter_name})
+            fe.dc.dc_creator(newsletter_name)
+
+        for tag in _entry_tags(entry):
+            fe.category(term=tag)
+
+        entry_url = _entry_url(entry)
+        if entry_url is not None:
+            fe.link(href=entry_url, rel="alternate")
+
+        body = entry.body or ""
+        fe.description(html_to_plain_summary(body) or entry.subject)
+        fe.content(body, type="html")
 
         timestamp = _normalize_received_at(entry.received_at)
         fe.published(timestamp)
@@ -158,19 +216,26 @@ def _build_json_feed(
 ) -> bytes:
     """Serialize newsletter entries into a JSON Feed 1.1 document."""
     url = base_url.rstrip("/")
-    items = []
+    items: list[dict[str, object]] = []
     for entry in entries:
         timestamp = _normalize_received_at(entry.received_at).isoformat()
-        items.append(
-            {
-                "id": f"urn:letterfeed:entry:{entry.id}",
-                "title": _entry_title(entry, is_master_feed),
-                "content_html": entry.body or "",
-                "date_published": timestamp,
-                "date_modified": timestamp,
-                "authors": [{"name": entry.newsletter.name}],
-            }
-        )
+        item: dict[str, object] = {
+            "id": f"urn:letterfeed:entry:{entry.id}",
+            "title": _entry_title(entry, is_master_feed),
+            "content_html": entry.body or "",
+            "date_published": timestamp,
+            "date_modified": timestamp,
+        }
+        newsletter_name = _entry_newsletter_name(entry)
+        if newsletter_name is not None:
+            item["authors"] = [{"name": newsletter_name}]
+        entry_url = _entry_url(entry)
+        if entry_url is not None:
+            item["url"] = entry_url
+        tags = _entry_tags(entry)
+        if tags:
+            item["tags"] = tags
+        items.append(item)
 
     payload: dict[str, object] = {
         "version": "https://jsonfeed.org/version/1.1",
