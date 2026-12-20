@@ -134,13 +134,30 @@ def test_get_imap_folders(mock_imap, client: TestClient, db_session: Session):
     assert response.json() == ["INBOX", "Processed"]
 
 
-@patch("app.routers.imap.process_emails")
-def test_trigger_email_processing(mock_process_emails, client: TestClient):
-    """Test triggering email processing manually."""
+@patch("app.routers.imap.start_background_email_processing")
+def test_trigger_email_processing(mock_start_bg, client: TestClient):
+    """Test triggering email processing asynchronously returns 202."""
     response = client.post("/imap/process")
-    assert response.status_code == 200
-    assert response.json() == {"message": "Email processing triggered successfully."}
-    mock_process_emails.assert_called_once()
+    assert response.status_code == 202
+    assert response.json() == {
+        "message": "Email processing started.",
+        "status": "running",
+    }
+    mock_start_bg.assert_called_once_with()
+
+
+@patch("app.routers.imap.start_background_email_processing")
+def test_trigger_email_processing_returns_409_when_locked(
+    mock_start_bg, client: TestClient
+):
+    """POST /imap/process returns 409 when a sync job is already running."""
+    from app.services.email_processor import ProcessingInProgressError
+
+    mock_start_bg.side_effect = ProcessingInProgressError(
+        "Email processing is already in progress."
+    )
+    response = client.post("/imap/process")
+    assert response.status_code == 409
 
 
 def test_create_newsletter(client: TestClient):
@@ -512,3 +529,146 @@ def test_rotate_master_feed_token(client: TestClient, db_session: Session):
     # Old token must now be rejected and new token accepted.
     assert client.get(f"/feeds/all?token={old_token}").status_code == 401
     assert client.get(f"/feeds/all?token={new_token}").status_code == 200
+
+    # Persisted metadata_version must change and survive a simulated restart.
+    import secrets
+
+    from app.crud import entries as entries_crud
+
+    db_settings = db_session.query(SettingsModel).first()
+    assert db_settings is not None
+    persisted_version = db_settings.metadata_version
+    assert persisted_version is not None
+    assert persisted_version == entries_crud.get_metadata_version()
+
+    entries_crud._metadata_version = secrets.token_hex(8)
+    assert entries_crud.init_metadata_version_from_db(db_session) == persisted_version
+
+
+def test_tag_feed_formats_etag_gzip_and_auth(client: TestClient, db_session: Session):
+    """GET/HEAD /feeds/tag/{tag} supports Atom/RSS/JSON, 304 ETag, gzip, 404, and token auth."""
+    import json
+    import xml.etree.ElementTree as ET
+
+    # Unknown tag returns 404 when auth is disabled.
+    assert client.get("/feeds/tag/nonexistent").status_code == 404
+
+    nl_ai_1 = client.post(
+        "/newsletters",
+        json={
+            "name": "AI One",
+            "sender_emails": [f"ai1_{uuid.uuid4()}@example.com"],
+            "tags": ["AI", "tech"],
+        },
+    ).json()["id"]
+    nl_ai_2 = client.post(
+        "/newsletters",
+        json={
+            "name": "AI Two",
+            "sender_emails": [f"ai2_{uuid.uuid4()}@example.com"],
+            "tags": ["ai"],
+        },
+    ).json()["id"]
+    nl_other = client.post(
+        "/newsletters",
+        json={
+            "name": "Other NL",
+            "sender_emails": [f"other_{uuid.uuid4()}@example.com"],
+            "tags": ["cooking"],
+        },
+    ).json()["id"]
+
+    for nid, subj, body in (
+        (nl_ai_1, "First AI", "<p>" + "A" * 1500 + "</p>"),
+        (nl_ai_2, "Second AI", "<p>Short AI</p>"),
+        (nl_other, "Pasta Recipe", "<p>Other</p>"),
+    ):
+        client.post(
+            f"/newsletters/{nid}/entries",
+            json={
+                "subject": subj,
+                "body": body,
+                "message_id": f"<tag_{uuid.uuid4()}@test.com>",
+            },
+        )
+
+    # Atom (case-insensitive tag lookup, gzip enabled)
+    atom_res = client.get("/feeds/tag/%20AI%20", headers={"Accept-Encoding": "gzip"})
+    assert atom_res.status_code == 200
+    assert "application/atom+xml" in atom_res.headers["content-type"]
+    assert atom_res.headers.get("content-encoding") == "gzip"
+    assert "<title>LetterFeed: #ai</title>" in atom_res.text
+    assert "[AI One] First AI" in atom_res.text
+    assert "[AI Two] Second AI" in atom_res.text
+    assert "Pasta Recipe" not in atom_res.text
+
+    # HEAD and 304 ETag
+    etag = atom_res.headers["ETag"]
+    head_res = client.head("/feeds/tag/ai")
+    assert head_res.status_code == 200
+    assert head_res.content == b""
+    assert head_res.headers["ETag"] == etag
+    assert (
+        client.get("/feeds/tag/ai", headers={"If-None-Match": etag}).status_code == 304
+    )
+
+    # RSS format
+    rss_res = client.get("/feeds/tag/ai?format=rss")
+    assert rss_res.status_code == 200
+    assert "application/rss+xml" in rss_res.headers["content-type"]
+    rss_root = ET.fromstring(rss_res.text)
+    rss_titles = [el.text for el in rss_root.findall("./channel/item/title")]
+    assert "[AI One] First AI" in rss_titles
+    assert "[AI Two] Second AI" in rss_titles
+    assert rss_root.find("./channel/title").text == "LetterFeed: #ai"
+
+    # JSON Feed 1.1 format
+    json_res = client.get("/feeds/tag/ai?format=json")
+    assert json_res.status_code == 200
+    assert "application/feed+json" in json_res.headers["content-type"]
+    payload = json.loads(json_res.text)
+    assert payload["version"] == "https://jsonfeed.org/version/1.1"
+    assert payload["title"] == "LetterFeed: #ai"
+    assert "/api/feeds/tag/ai?format=json" in payload["feed_url"]
+    assert {item["title"] for item in payload["items"]} == {
+        "[AI One] First AI",
+        "[AI Two] Second AI",
+    }
+
+    # New entry in tagged newsletter busts ETag immediately.
+    client.post(
+        f"/newsletters/{nl_ai_1}/entries",
+        json={
+            "subject": "Third AI",
+            "body": "<p>New</p>",
+            "message_id": f"<tag_{uuid.uuid4()}@test.com>",
+        },
+    )
+    fresh_res = client.get("/feeds/tag/ai", headers={"If-None-Match": etag})
+    assert fresh_res.status_code == 200
+    assert fresh_res.headers["ETag"] != etag
+    assert "[AI One] Third AI" in fresh_res.text
+
+    # Auth enforcement: 401 before 404 when auth is enabled, 200 with valid token.
+    settings = create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.example.com",
+            imap_username="test@example.com",
+            imap_password="password",
+            auth_username="admin",
+            auth_password="password",
+        ),
+    )
+    assert client.get("/feeds/tag/ai").status_code == 401
+    assert client.get("/feeds/tag/ai?token=wrong").status_code == 401
+    assert client.get("/feeds/tag/nonexistent").status_code == 401
+    authed = client.get(f"/feeds/tag/ai?token={settings.master_feed_token}")
+    assert authed.status_code == 200
+    assert authed.headers["Cache-Control"].startswith("private,")
+    assert (
+        client.get(
+            f"/feeds/tag/nonexistent?token={settings.master_feed_token}"
+        ).status_code
+        == 404
+    )

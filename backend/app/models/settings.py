@@ -1,4 +1,5 @@
-from sqlalchemy import Boolean, Column, Integer, String
+from sqlalchemy import Boolean, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 
@@ -8,16 +9,24 @@ class Settings(Base):
 
     __tablename__ = "settings"
 
-    id = Column(Integer, primary_key=True)
-    imap_server = Column(String, nullable=True, default="")
-    imap_username = Column(String, nullable=True, default="")
-    imap_password = Column(String, nullable=True)
-    search_folder = Column(String, default="INBOX")
-    move_to_folder = Column(String, nullable=True)
-    mark_as_read = Column(Boolean, default=False)
-    email_check_interval = Column(Integer, default=15)  # Interval in minutes
-    auto_add_new_senders = Column(Boolean, default=False)
-    auth_username = Column(String, nullable=True)
-    auth_password_hash = Column(String, nullable=True)
-    master_feed_token = Column(String, nullable=True)
-    metadata_version = Column(String, nullable=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    imap_server: Mapped[str | None] = mapped_column(String, nullable=True, default="")
+    imap_username: Mapped[str | None] = mapped_column(String, nullable=True, default="")
+    imap_password: Mapped[str | None] = mapped_column(String, nullable=True)
+    search_folder: Mapped[str | None] = mapped_column(
+        String, default="INBOX", nullable=True
+    )
+    move_to_folder: Mapped[str | None] = mapped_column(String, nullable=True)
+    mark_as_read: Mapped[bool | None] = mapped_column(
+        Boolean, default=False, nullable=True
+    )
+    email_check_interval: Mapped[int | None] = mapped_column(
+        Integer, default=15, nullable=True
+    )  # Interval in minutes
+    auto_add_new_senders: Mapped[bool | None] = mapped_column(
+        Boolean, default=False, nullable=True
+    )
+    auth_username: Mapped[str | None] = mapped_column(String, nullable=True)
+    auth_password_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    master_feed_token: Mapped[str | None] = mapped_column(String, nullable=True)
+    metadata_version: Mapped[str | None] = mapped_column(String, nullable=True)

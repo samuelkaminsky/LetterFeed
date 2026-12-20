@@ -21,20 +21,20 @@ class Settings(BaseSettings):
         return self
 
     production: bool = Field(
-        False,
+        default=False,
         validation_alias=AliasChoices("PRODUCTION", "LETTERFEED_PRODUCTION"),
     )
     git_sha: str = Field(
-        "unknown",
+        default="unknown",
         validation_alias=AliasChoices("GIT_SHA", "LETTERFEED_GIT_SHA"),
     )
 
     database_url: str = Field(
-        "sqlite:////data/letterfeed.db",
+        default="sqlite:////data/letterfeed.db",
         validation_alias=AliasChoices("DATABASE_URL", "LETTERFEED_DATABASE_URL"),
     )
     app_base_url: str = Field(
-        "http://backend:8000",
+        default="http://backend:8000",
         validation_alias=AliasChoices("APP_BASE_URL", "LETTERFEED_APP_BASE_URL"),
     )
     imap_server: str = ""
@@ -54,13 +54,13 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     master_feed_limit: int = Field(
-        100,
+        default=100,
         validation_alias=AliasChoices(
             "MASTER_FEED_LIMIT", "LETTERFEED_MASTER_FEED_LIMIT"
         ),
     )
     newsletter_feed_limit: int = Field(
-        50,
+        default=50,
         validation_alias=AliasChoices(
             "NEWSLETTER_FEED_LIMIT", "LETTERFEED_NEWSLETTER_FEED_LIMIT"
         ),
@@ -77,7 +77,7 @@ class Settings(BaseSettings):
     smtp_password: str | None = None
     notification_email_to: str | None = None
     cors_origins: str = Field(
-        "",
+        default="",
         validation_alias=AliasChoices("CORS_ORIGINS", "LETTERFEED_CORS_ORIGINS"),
     )
 

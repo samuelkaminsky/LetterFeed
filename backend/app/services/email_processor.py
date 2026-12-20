@@ -1,9 +1,11 @@
 import email
 import fnmatch
+import hashlib
 import imaplib
 import re
 import smtplib
 import threading
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from email.header import decode_header, make_header
 from email.message import EmailMessage, Message
@@ -15,9 +17,19 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings as env_settings
+from app.core.database import SessionLocal
 from app.core.imap import parse_folder_name, quote_mailbox, send_client_id
 from app.core.logging import get_logger
-from app.core.sanitization import sanitize_html, strip_control_chars
+from app.core.sanitization import (
+    format_plain_text_as_html,
+    sanitize_html,
+    strip_control_chars,
+)
+from app.core.sync_status import (
+    record_sync_error,
+    record_sync_start,
+    record_sync_success,
+)
 from app.crud.entries import (
     create_entry,
     get_entry_by_message_id,
@@ -34,7 +46,7 @@ from app.services.feed_generator import generate_feed, generate_master_feed
 
 logger = get_logger(__name__)
 
-_HEADER_FETCH_SPEC = "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+_HEADER_FETCH_SPEC = "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT DATE LIST-ID)])"
 _FULL_BODY_FETCH_SPEC = "(BODY.PEEK[])"
 _HEADER_FETCH_BATCH_SIZE = 100
 _SEQ_NUM_RE = re.compile(rb"^\s*(\d+)\b")
@@ -155,7 +167,12 @@ def _normalize_email_id(num: str | bytes) -> bytes:
     return num if isinstance(num, bytes) else num.encode("ascii")
 
 
-def _extract_single_fetch_payload(data: list[object] | None) -> bytes | None:
+def _format_email_id(num: str | bytes) -> str:
+    """Normalize an IMAP sequence ID to an ASCII string."""
+    return num.decode("ascii", "ignore") if isinstance(num, bytes) else num
+
+
+def _extract_single_fetch_payload(data: Sequence[object] | None) -> bytes | None:
     """Return the first raw byte payload from an IMAP FETCH response."""
     if not data:
         return None
@@ -167,11 +184,12 @@ def _extract_single_fetch_payload(data: list[object] | None) -> bytes | None:
 
 def _fetch_email_headers(mail: imaplib.IMAP4_SSL, num: str | bytes) -> Message | None:
     """Fetch and parse identifying headers for a single email."""
-    status, data = mail.fetch(num, _HEADER_FETCH_SPEC)
+    email_id = _format_email_id(num)
+    status, data = mail.fetch(email_id, _HEADER_FETCH_SPEC)
     payload = _extract_single_fetch_payload(data)
     if status != "OK" or payload is None:
         logger.warning(
-            f"Failed to fetch headers for email with id={num} or response data is invalid"
+            f"Failed to fetch headers for email with id={email_id} or response data is invalid"
         )
         return None
     return BytesHeaderParser().parsebytes(payload)
@@ -185,7 +203,7 @@ def _fetch_email_headers_batch(
         return {}
 
     normalized_ids = [_normalize_email_id(num) for num in email_ids]
-    sequence_set = b",".join(normalized_ids)
+    sequence_set = ",".join(_format_email_id(num) for num in normalized_ids)
     try:
         status, data = mail.fetch(sequence_set, _HEADER_FETCH_SPEC)
     except (imaplib.IMAP4.abort, OSError):
@@ -226,18 +244,19 @@ def _fetch_email_headers_batch(
 
 def _fetch_full_email(mail: imaplib.IMAP4_SSL, num: str | bytes) -> Message | None:
     """Fetch and parse the full MIME message for a single email."""
-    status, data = mail.fetch(num, _FULL_BODY_FETCH_SPEC)
+    email_id = _format_email_id(num)
+    status, data = mail.fetch(email_id, _FULL_BODY_FETCH_SPEC)
     payload = _extract_single_fetch_payload(data)
     if status != "OK" or payload is None:
         logger.warning(
-            f"Failed to fetch email with id={num} or response data is invalid"
+            f"Failed to fetch email with id={email_id} or response data is invalid"
         )
         return None
     return email.message_from_bytes(payload)
 
 
 def _get_email_body(msg: Message) -> str:
-    """Extract the HTML body from an email message, falling back to plain text."""
+    """Extract the HTML body from an email message, falling back to formatted plain text."""
     html_body = ""
     text_body = ""
     for part in msg.walk():
@@ -249,20 +268,22 @@ def _get_email_body(msg: Message) -> str:
         if ctype == "text/html":
             try:
                 payload = part.get_payload(decode=True)
-                charset = part.get_content_charset() or "utf-8"
-                html_body = payload.decode(charset, "ignore")
+                if isinstance(payload, bytes):
+                    charset = part.get_content_charset() or "utf-8"
+                    html_body = payload.decode(charset, "ignore")
             except Exception:
                 pass
         elif ctype == "text/plain":
             try:
                 payload = part.get_payload(decode=True)
-                charset = part.get_content_charset() or "utf-8"
-                text_body = payload.decode(charset, "ignore")
+                if isinstance(payload, bytes):
+                    charset = part.get_content_charset() or "utf-8"
+                    text_body = payload.decode(charset, "ignore")
             except Exception:
                 pass
 
-    # Prefer HTML body, but fall back to plain text if HTML is empty
-    return html_body or text_body
+    # Prefer HTML body, but fall back to formatted plain text if HTML is empty
+    return html_body or format_plain_text_as_html(text_body)
 
 
 def _extract_and_clean_html(raw_html_content: str) -> dict[str, str]:
@@ -337,6 +358,66 @@ class ProcessingInProgressError(Exception):
 _processing_lock = threading.Lock()
 
 
+def _decode_header_value(value: str | None) -> str:
+    """Decode an RFC 2047 email header value safely to a string."""
+    if not value:
+        return ""
+    try:
+        return str(make_header(decode_header(value)))
+    except Exception:
+        return value
+
+
+def _matches_header_filter(header_value: str, pattern: str | None) -> bool:
+    """Return True when pattern is empty or matches header_value case-insensitively."""
+    if not pattern:
+        return True
+    needle = pattern.strip().lower()
+    if not needle:
+        return True
+    haystack = header_value.lower()
+    if "*" in needle or "?" in needle:
+        return fnmatch.fnmatchcase(haystack, needle)
+    return needle in haystack
+
+
+def _synthetic_message_id(sender: str, date_hdr: str, raw_subject: str) -> str:
+    """Build a deterministic synthetic Message-ID when an email lacks one."""
+    digest = hashlib.sha256(
+        f"{sender}|{date_hdr}|{raw_subject}".encode("utf-8", "ignore")
+    ).hexdigest()
+    return f"<synthetic-{digest}@letterfeed.local>"
+
+
+def _match_newsletters_for_sender(
+    sender: str, sender_map: dict[str, list[Newsletter]]
+) -> list[Newsletter]:
+    """Collect all unique newsletters matching sender across exact and wildcard patterns."""
+    matched: list[Newsletter] = []
+    seen_ids: set[str] = set()
+
+    def _add_candidates(candidates: object) -> None:
+        if not candidates:
+            return
+        items: Iterable[Newsletter]
+        if isinstance(candidates, list | tuple):
+            items = candidates
+        elif isinstance(candidates, Newsletter):
+            items = (candidates,)
+        else:
+            return
+        for nl in items:
+            if nl.id not in seen_ids:
+                seen_ids.add(nl.id)
+                matched.append(nl)
+
+    _add_candidates(sender_map.get(sender))
+    for sender_pattern, nls in sender_map.items():
+        if sender_pattern != sender and fnmatch.fnmatchcase(sender, sender_pattern):
+            _add_candidates(nls)
+    return matched
+
+
 def _auto_add_newsletter(
     db: Session,
     sender: str,
@@ -369,7 +450,7 @@ def _auto_add_newsletter(
 
     logger.info(f"Auto-adding new newsletter for sender: {sender}")
     # Decode the 'From' header to handle non-ASCII characters in the sender's name
-    from_header = str(make_header(decode_header(msg.get("From", ""))))
+    from_header = _decode_header_value(msg.get("From", ""))
     newsletter_name = email.utils.parseaddr(from_header)[0] or sender
     new_newsletter_schema = NewsletterCreate(
         name=newsletter_name,
@@ -390,7 +471,7 @@ def _auto_add_newsletter(
     return new_nl
 
 
-def _process_single_email(
+def _process_single_email_with_count(
     num: str | bytes,
     mail: imaplib.IMAP4_SSL,
     db: Session,
@@ -398,43 +479,38 @@ def _process_single_email(
     settings: Settings,
     detected_archive: str | None = None,
     header_msg: Message | None = None,
-) -> bool:
-    r"""Process a single email message, returning True if flagged \Deleted."""
+) -> tuple[bool, int]:
+    r"""Process a single email, returning (flagged \Deleted, created entry count)."""
+    email_id = _format_email_id(num)
+    created_count = 0
     try:
         if header_msg is None:
-            header_msg = _fetch_email_headers(mail, num)
+            header_msg = _fetch_email_headers(mail, email_id)
         if header_msg is None:
-            return False
+            return False, 0
 
         # Email addresses are matched case-insensitively: senders frequently
         # vary the case of the domain (and occasionally the local part).
         sender = email.utils.parseaddr(header_msg.get("From") or "")[1].lower()
-        message_id = header_msg.get("Message-ID")
+        date_hdr = (header_msg.get("Date") or "").strip()
         raw_subject = header_msg.get("Subject") or "(No Subject)"
-
-        if not message_id:
-            logger.warning(
-                f"Email from {sender} with subject '{raw_subject}' has no Message-ID, skipping."
-            )
-            return False
+        raw_message_id = (header_msg.get("Message-ID") or "").strip()
+        message_id = raw_message_id or _synthetic_message_id(
+            sender, date_hdr, raw_subject
+        )
 
         if not sender:
             logger.warning(
-                f"Email id={num} with Message-ID {message_id} has no sender address, skipping."
+                f"Email id={email_id} with Message-ID {message_id} has no sender address, skipping."
             )
-            return False
+            return False, 0
 
-        newsletters = sender_map.get(sender, [])
+        if not raw_message_id:
+            logger.info(
+                f"Email from {sender} with subject '{raw_subject}' has no Message-ID; using synthetic ID {message_id}."
+            )
 
-        # If no exact match, check for wildcard matches
-        if not newsletters:
-            for sender_pattern, nls in sender_map.items():
-                if fnmatch.fnmatchcase(sender, sender_pattern):
-                    newsletters = nls
-                    break
-
-        if newsletters and not isinstance(newsletters, list | tuple):
-            newsletters = [newsletters]
+        newsletters = _match_newsletters_for_sender(sender, sender_map)
 
         if not newsletters and settings.auto_add_new_senders:
             new_nl = _auto_add_newsletter(db, sender, header_msg, settings)
@@ -443,13 +519,27 @@ def _process_single_email(
                 sender_map[sender] = [new_nl]
 
         if not newsletters:
-            return False
+            return False, 0
+
+        decoded_subject = _decode_header_value(header_msg.get("Subject"))
+        decoded_list_id = _decode_header_value(header_msg.get("List-Id"))
+        newsletters = [
+            nl
+            for nl in newsletters
+            if _matches_header_filter(decoded_subject, nl.subject_filter)
+            and _matches_header_filter(decoded_list_id, nl.list_id_filter)
+        ]
+        if not newsletters:
+            logger.debug(
+                f"Email from {sender} with subject '{raw_subject}' did not match newsletter header filters."
+            )
+            return False, 0
 
         logger.debug(f"Processing email from {sender} with subject '{raw_subject}'")
 
         # Check which newsletters still need this message before fetching the full body.
         any_success = False
-        move_folder = None
+        move_folder: str | None = None
         pending_newsletters: list[Newsletter] = []
 
         for newsletter in newsletters:
@@ -469,23 +559,28 @@ def _process_single_email(
                 move_folder = newsletter.move_to_folder
 
         if pending_newsletters:
-            msg = _fetch_full_email(mail, num)
+            msg = _fetch_full_email(mail, email_id)
             if msg is None:
-                return False
+                return False, 0
 
-            subject = str(make_header(decode_header(msg.get("Subject") or raw_subject)))
+            subject = _decode_header_value(msg.get("Subject") or raw_subject)
             body = _get_email_body(msg)
             date_str = msg["Date"]
 
-            received_at = None
+            received_at: datetime | None = None
             if date_str:
                 try:
-                    received_at = email.utils.parsedate_to_datetime(date_str)
+                    parsed_dt = email.utils.parsedate_to_datetime(date_str)
+                    received_at = (
+                        parsed_dt.astimezone(UTC).replace(tzinfo=None)
+                        if parsed_dt.tzinfo is not None
+                        else parsed_dt
+                    )
                 except Exception as e:
                     logger.warning(
                         f"Failed to parse email date '{date_str}': {e}. Falling back to current UTC time."
                     )
-                    received_at = datetime.now(UTC)
+                    received_at = datetime.now(UTC).replace(tzinfo=None)
 
             for newsletter in pending_newsletters:
                 # Prepare and sanitize entry body once before persistence
@@ -518,6 +613,7 @@ def _process_single_email(
                         f"Created new entry for newsletter '{newsletter.name}' from sender {sender}"
                     )
                     any_success = True
+                    created_count += 1
                 else:
                     logger.error(
                         f"Failed to create entry for newsletter '{newsletter.name}' from sender {sender}."
@@ -525,36 +621,60 @@ def _process_single_email(
 
         if not any_success:
             logger.error(
-                f"Email id={num} could not be successfully processed for any matching newsletters. Leaving it in place."
+                f"Email id={email_id} could not be successfully processed for any matching newsletters. Leaving it in place."
             )
-            return False
+            return False, created_count
 
         if settings.mark_as_read:
-            logger.debug(f"Marking email with id={num} as read")
-            mail.store(num, "+FLAGS", "\\Seen")
+            logger.debug(f"Marking email with id={email_id} as read")
+            mail.store(email_id, "+FLAGS", "\\Seen")
 
         # Resolve the final archive folder destination
         final_move_folder = move_folder or settings.move_to_folder or detected_archive
         if final_move_folder:
-            logger.debug(f"Moving email with id={num} to {final_move_folder}")
+            logger.debug(f"Moving email with id={email_id} to {final_move_folder}")
             copy_status, copy_response = mail.copy(
-                num, quote_mailbox(final_move_folder)
+                email_id, quote_mailbox(final_move_folder)
             )
             if copy_status == "OK":
-                mail.store(num, "+FLAGS", "\\Deleted")
-                return True
+                mail.store(email_id, "+FLAGS", "\\Deleted")
+                return True, created_count
             logger.error(
-                f"Failed to copy email id={num} to folder '{final_move_folder}' "
+                f"Failed to copy email id={email_id} to folder '{final_move_folder}' "
                 f"(status={copy_status}, response={copy_response}). "
                 "Leaving it in place to avoid data loss."
             )
         else:
             logger.warning(
-                f"Could not archive email with id={num} because no move folder is configured and no Archive folder was auto-detected."
+                f"Could not archive email with id={email_id} because no move folder is configured and no Archive folder was auto-detected."
             )
     except Exception as e:
-        logger.error(f"Failed to process single email id={num}: {e}", exc_info=True)
-    return False
+        logger.error(
+            f"Failed to process single email id={email_id}: {e}", exc_info=True
+        )
+    return False, created_count
+
+
+def _process_single_email(
+    num: str | bytes,
+    mail: imaplib.IMAP4_SSL,
+    db: Session,
+    sender_map: dict[str, list[Newsletter]],
+    settings: Settings,
+    detected_archive: str | None = None,
+    header_msg: Message | None = None,
+) -> bool:
+    r"""Process a single email message, returning True if flagged \Deleted."""
+    deleted, _ = _process_single_email_with_count(
+        num,
+        mail,
+        db,
+        sender_map,
+        settings,
+        detected_archive=detected_archive,
+        header_msg=header_msg,
+    )
+    return deleted
 
 
 def _prewarm_feed_caches(db: Session) -> None:
@@ -587,16 +707,15 @@ def _prewarm_feed_caches(db: Session) -> None:
         logger.warning(f"Failed to pre-warm feed cache after email processing: {e}")
 
 
-def process_emails(db: Session) -> None:
-    """Process unread emails, add them as entries, and manage newsletters."""
-    if not _processing_lock.acquire(blocking=False):
-        logger.warning("Email processing is already in progress. Skipping.")
-        raise ProcessingInProgressError("Email processing is already in progress.")
-
+def _process_emails_locked(db: Session) -> None:
+    """Run email processing assuming the caller already holds _processing_lock."""
+    record_sync_start()
+    ingested_count = 0
     try:
         logger.info("Starting email processing...")
         settings = get_settings(db, with_password=True)
         if not _is_configured(settings):
+            record_sync_success(0)
             return
 
         all_newsletters = get_all_newsletters_for_processing(db)
@@ -676,7 +795,7 @@ def process_emails(db: Session) -> None:
                     )
                     for num in batch_ids:
                         header_msg = headers_by_id.get(_normalize_email_id(num))
-                        if _process_single_email(
+                        deleted, created = _process_single_email_with_count(
                             num,
                             mail,
                             db,
@@ -684,7 +803,9 @@ def process_emails(db: Session) -> None:
                             settings,
                             detected_archive,
                             header_msg=header_msg,
-                        ):
+                        )
+                        ingested_count += created
+                        if deleted:
                             any_deleted = True
 
                 if any_deleted:
@@ -707,6 +828,50 @@ def process_emails(db: Session) -> None:
 
         _prewarm_feed_caches(db)
 
+        record_sync_success(ingested_count)
         logger.info("Email processing finished successfully.")
+    except Exception as exc:
+        record_sync_error(str(exc))
+        raise
+
+
+def process_emails(db: Session) -> None:
+    """Process unread emails, add them as entries, and manage newsletters."""
+    if not _processing_lock.acquire(blocking=False):
+        logger.warning("Email processing is already in progress. Skipping.")
+        raise ProcessingInProgressError("Email processing is already in progress.")
+
+    try:
+        _process_emails_locked(db)
     finally:
         _processing_lock.release()
+
+
+def _run_background_email_processing() -> None:
+    """Execute email processing in a dedicated DB session and release the lock."""
+    db = SessionLocal()
+    try:
+        _process_emails_locked(db)
+    except Exception as exc:
+        logger.error(f"Error in background email processing: {exc}", exc_info=True)
+    finally:
+        db.close()
+        _processing_lock.release()
+
+
+def start_background_email_processing() -> None:
+    """Start email processing in a daemon thread or raise ProcessingInProgressError."""
+    if not _processing_lock.acquire(blocking=False):
+        logger.warning("Email processing is already in progress. Skipping.")
+        raise ProcessingInProgressError("Email processing is already in progress.")
+
+    try:
+        thread = threading.Thread(
+            target=_run_background_email_processing,
+            name="letterfeed-email-processor",
+            daemon=True,
+        )
+        thread.start()
+    except Exception:
+        _processing_lock.release()
+        raise

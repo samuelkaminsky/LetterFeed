@@ -1,5 +1,4 @@
 import os
-import secrets
 import sqlite3
 import tempfile
 from datetime import UTC, datetime
@@ -18,15 +17,18 @@ from app.core.imap import _test_imap_connection, get_folders
 from app.core.logging import get_logger
 from app.core.scheduler import get_next_run_time, reschedule_email_job
 from app.core.sync_status import SyncStatus, get_sync_status
-from app.crud.entries import bump_metadata_version
 from app.crud.settings import (
-    clear_master_feed_token_cache,
     create_or_update_settings,
     get_settings,
 )
-from app.models.settings import Settings as SettingsModel
+from app.crud.settings import (
+    rotate_master_feed_token as rotate_stored_master_feed_token,
+)
 from app.schemas.settings import Settings, SettingsCreate
-from app.services.email_processor import ProcessingInProgressError, process_emails
+from app.services.email_processor import (
+    ProcessingInProgressError,
+    start_background_email_processing,
+)
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -155,13 +157,13 @@ def read_folders(db: Session = Depends(get_db)):
     return folders
 
 
-@router.post("/imap/process")
-def trigger_email_processing(db: Session = Depends(get_db)):
-    """Trigger the email processing manually."""
+@router.post("/imap/process", status_code=202)
+def trigger_email_processing() -> dict[str, str]:
+    """Trigger email processing asynchronously in a background thread."""
     logger.info("Request to manually trigger email processing")
     try:
-        process_emails(db)
-        return {"message": "Email processing triggered successfully."}
+        start_background_email_processing()
+        return {"message": "Email processing started.", "status": "running"}
     except ProcessingInProgressError as e:
         logger.warning("Manual email processing triggered but already in progress.")
         raise HTTPException(status_code=409, detail=str(e))
@@ -252,14 +254,8 @@ def download_database_backup(background_tasks: BackgroundTasks) -> FileResponse:
 def rotate_master_feed_token(db: Session = Depends(get_db)) -> MasterFeedTokenResponse:
     """Rotate the master feed token and invalidate related caches."""
     logger.info("Request to rotate master feed token")
-    db_settings = db.query(SettingsModel).first()
-    if not db_settings:
+    new_token = rotate_stored_master_feed_token(db)
+    if new_token is None:
         logger.warning("Cannot rotate master feed token: settings not found")
         raise HTTPException(status_code=404, detail="IMAP settings not found")
-
-    new_token = secrets.token_hex(16)
-    db_settings.master_feed_token = new_token
-    db.commit()
-    clear_master_feed_token_cache()
-    bump_metadata_version()
     return MasterFeedTokenResponse(master_feed_token=new_token)
