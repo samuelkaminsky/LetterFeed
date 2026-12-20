@@ -1135,6 +1135,12 @@ def backfill_newsletter_emails(
                 )
                 if new_entry is not None:
                     ingested += 1
+    except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError) as exc:
+        logger.error(
+            f"IMAP error during backfill for newsletter_id={newsletter.id}: {exc}",
+            exc_info=True,
+        )
+        raise RuntimeError(f"IMAP backfill failed: {exc}") from exc
     finally:
         _close_imap_connection(mail)
 

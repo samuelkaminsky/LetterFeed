@@ -1890,3 +1890,89 @@ def test_backfill_newsletter_emails_readonly_newest_first_filters_and_limit(
     ):
         backfill_newsletter_emails(db_session, nl.id)
     mock_mail.logout.assert_called_once()
+
+
+def test_backfill_mid_session_imap_errors_return_502_with_headers(
+    client: TestClient, db_session: Session
+):
+    """Mid-backfill IMAP4.abort, IMAP4.error, and OSError become 502 with security/CORS headers."""
+    import pytest
+
+    from app.core.security import SECURITY_HEADERS
+    from app.services.email_processor import backfill_newsletter_emails
+
+    create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="imap.test.com",
+            imap_username="test",
+            imap_password="password",
+            search_folder="INBOX",
+        ),
+    )
+    nl = create_newsletter(
+        db_session,
+        NewsletterCreate(name="Mid Err NL", sender_emails=["news@example.com"]),
+    )
+    assert nl is not None
+
+    header_bytes = (
+        b"From: news@example.com\r\nSubject: Issue\r\nMessage-ID: <mid-err-1>\r\n\r\n"
+    )
+    scenarios: list[tuple[str, list[object], str]] = [
+        ("search abort", [imaplib.IMAP4.abort("eof on search")], "eof on search"),
+        (
+            "batch fetch abort",
+            [("OK", [b"1 2"]), imaplib.IMAP4.abort("batch dropped")],
+            "batch dropped",
+        ),
+        (
+            "single fetch error",
+            [("OK", [b"1"]), imaplib.IMAP4.error("bad fetch")],
+            "bad fetch",
+        ),
+        (
+            "single fetch oserror",
+            [("OK", [b"1"]), OSError("reset by peer")],
+            "reset by peer",
+        ),
+        (
+            "full fetch abort",
+            [
+                ("OK", [b"1"]),
+                ("OK", [(b"1 (UID 1 BODY[HEADER.FIELDS (...)])", header_bytes)]),
+                imaplib.IMAP4.abort("dropped mid-body"),
+            ],
+            "dropped mid-body",
+        ),
+    ]
+
+    for label, side_effects, expected_text in scenarios:
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1",)
+        mock_mail.capability.return_value = ("OK", [b"IMAP4REV1"])
+        mock_mail.select.return_value = ("OK", [b"2"])
+        mock_mail.uid.side_effect = side_effects
+
+        with (
+            patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail),
+            pytest.raises(RuntimeError, match=f"IMAP backfill failed: {expected_text}"),
+        ):
+            backfill_newsletter_emails(db_session, nl.id)
+        assert mock_mail.logout.call_count == 1, f"{label} did not close IMAP"
+
+        mock_mail.logout.reset_mock()
+        mock_mail.uid.side_effect = side_effects
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            resp = client.post(
+                f"/newsletters/{nl.id}/backfill",
+                headers={"Origin": "http://localhost:5173"},
+            )
+        assert resp.status_code == 502, label
+        assert expected_text in resp.json()["detail"], label
+        assert (
+            resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+        )
+        for header, value in SECURITY_HEADERS.items():
+            assert resp.headers[header] == value
+        assert mock_mail.logout.call_count == 1, f"{label} endpoint did not close IMAP"
