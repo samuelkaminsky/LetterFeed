@@ -1,5 +1,7 @@
+import json
 from datetime import UTC, datetime
-from urllib.parse import urlsplit
+from typing import Literal
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import Request
 from feedgen.feed import FeedGenerator
@@ -10,6 +12,14 @@ from app.core.config import settings
 from app.crud.entries import get_all_entries, get_entries_by_newsletter
 from app.crud.newsletters import get_newsletter_by_identifier
 from app.models.entries import Entry
+
+FeedFormat = Literal["atom", "rss", "json"]
+
+FEED_MEDIA_TYPES: dict[FeedFormat, str] = {
+    "atom": "application/atom+xml",
+    "rss": "application/rss+xml",
+    "json": "application/feed+json",
+}
 
 
 def _trusted_hosts() -> set[str]:
@@ -60,6 +70,40 @@ def _get_base_url(
     return url
 
 
+def _with_format_query(url: str, feed_format: FeedFormat) -> str:
+    """Append the format query parameter for non-Atom feed URLs."""
+    if feed_format == "atom":
+        return url
+    parts = urlsplit(url)
+    params = [
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if key != "format"
+    ]
+    params.append(("format", feed_format))
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment)
+    )
+
+
+def _normalize_received_at(received_at: datetime | None) -> datetime:
+    """Return a timezone-aware datetime, treating naive timestamps as UTC."""
+    if received_at is None:
+        return datetime.now(UTC)
+    if received_at.tzinfo is None:
+        return received_at.replace(tzinfo=UTC)
+    return received_at
+
+
+def _entry_title(entry: Entry, is_master_feed: bool) -> str:
+    """Format the feed entry title, prefixing the newsletter name on master feeds."""
+    return (
+        f"[{entry.newsletter.name}] {entry.subject}"
+        if is_master_feed
+        else entry.subject
+    )
+
+
 def _create_feed_generator(
     feed_id: str,
     title: str,
@@ -67,7 +111,7 @@ def _create_feed_generator(
     description: str,
     base_url: str | None = None,
 ) -> FeedGenerator:
-    """Initialize and configures a FeedGenerator instance."""
+    """Initialize and configure a FeedGenerator instance."""
     url = (base_url or settings.app_base_url).rstrip("/")
     logo_url = f"{url}/logo.png"
     icon_url = f"{url}/favicon.ico"
@@ -89,25 +133,89 @@ def _add_entries_to_feed(
     """Add a list of entries to a FeedGenerator instance."""
     for entry in entries:
         fe = fg.add_entry()
-        fe.id(f"urn:letterfeed:entry:{entry.id}")
-        fe.title(
-            f"[{entry.newsletter.name}] {entry.subject}"
-            if is_master_feed
-            else entry.subject
+        entry_id = f"urn:letterfeed:entry:{entry.id}"
+        fe.id(entry_id)
+        fe.guid(entry_id, permalink=False)
+        fe.title(_entry_title(entry, is_master_feed))
+        fe.content(entry.body or "", type="html")
+
+        timestamp = _normalize_received_at(entry.received_at)
+        fe.published(timestamp)
+        fe.updated(timestamp)
+
+
+def _build_json_feed(
+    title: str,
+    feed_url: str,
+    description: str,
+    base_url: str,
+    entries: list[Entry],
+    is_master_feed: bool = False,
+) -> bytes:
+    """Serialize newsletter entries into a JSON Feed 1.1 document."""
+    url = base_url.rstrip("/")
+    items = []
+    for entry in entries:
+        timestamp = _normalize_received_at(entry.received_at).isoformat()
+        items.append(
+            {
+                "id": f"urn:letterfeed:entry:{entry.id}",
+                "title": _entry_title(entry, is_master_feed),
+                "content_html": entry.body or "",
+                "date_published": timestamp,
+                "date_modified": timestamp,
+                "authors": [{"name": entry.newsletter.name}],
+            }
         )
-        fe.content(entry.body, type="html")
 
-        received_at = entry.received_at
-        if received_at is None:
-            received_at = datetime.now(UTC)
+    payload: dict[str, object] = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": title,
+        "home_page_url": f"{url}/",
+        "feed_url": feed_url,
+        "description": description,
+        "icon": f"{url}/logo.png",
+        "favicon": f"{url}/favicon.ico",
+        "items": items,
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
 
-        if received_at.tzinfo is None:
-            timezone_aware_received_at = received_at.replace(tzinfo=UTC)
-            fe.published(timezone_aware_received_at)
-            fe.updated(timezone_aware_received_at)
-        else:
-            fe.published(received_at)
-            fe.updated(received_at)
+
+def _render_feed(
+    feed_format: FeedFormat,
+    feed_id: str,
+    title: str,
+    feed_url: str,
+    description: str,
+    base_url: str,
+    entries: list[Entry],
+    is_master_feed: bool = False,
+) -> bytes:
+    """Render feed metadata and entries in the requested format."""
+    if feed_format == "json":
+        return _build_json_feed(
+            title=title,
+            feed_url=feed_url,
+            description=description,
+            base_url=base_url,
+            entries=entries,
+            is_master_feed=is_master_feed,
+        )
+
+    fg = _create_feed_generator(
+        feed_id=feed_id,
+        title=title,
+        feed_url=feed_url,
+        description=description,
+        base_url=base_url,
+    )
+    _add_entries_to_feed(fg, entries, is_master_feed=is_master_feed)
+
+    if feed_format == "rss":
+        return fg.rss_str(pretty=False)
+    return fg.atom_str(pretty=False)
 
 
 def generate_feed(
@@ -116,8 +224,9 @@ def generate_feed(
     base_url: str | None = None,
     request: Request | None = None,
     limit: int | None = None,
+    feed_format: FeedFormat = "atom",
 ) -> bytes | None:
-    """Generate an Atom feed for a given newsletter."""
+    """Generate a feed for a given newsletter in the requested format."""
     newsletter = get_newsletter_by_identifier(db, feed_identifier)
     if not newsletter:
         return None
@@ -128,42 +237,41 @@ def generate_feed(
     feed_path_id = (
         newsletter.id if is_auth_enabled(db) else (newsletter.slug or newsletter.id)
     )
-    feed_url = f"{url}/api/feeds/{feed_path_id}"
+    feed_url = _with_format_query(f"{url}/api/feeds/{feed_path_id}", feed_format)
     sender_emails = ", ".join([s.email for s in newsletter.senders])
     description = f"A feed of newsletters from {sender_emails}"
 
-    fg = _create_feed_generator(
+    return _render_feed(
+        feed_format=feed_format,
         feed_id=f"urn:letterfeed:newsletter:{newsletter.id}",
         title=newsletter.name,
         feed_url=feed_url,
         description=description,
         base_url=url,
+        entries=entries,
+        is_master_feed=False,
     )
-
-    _add_entries_to_feed(fg, entries)
-
-    return fg.atom_str(pretty=False)
 
 
 def generate_master_feed(
     db: Session,
     base_url: str | None = None,
     request: Request | None = None,
-):
-    """Generate a master Atom feed for all newsletters."""
+    feed_format: FeedFormat = "atom",
+) -> bytes:
+    """Generate a master feed for all newsletters in the requested format."""
     entries = get_all_entries(db, limit=settings.master_feed_limit)
 
     url = _get_base_url(request, base_url)
-    feed_url = f"{url}/api/feeds/all"
+    feed_url = _with_format_query(f"{url}/api/feeds/all", feed_format)
 
-    fg = _create_feed_generator(
+    return _render_feed(
+        feed_format=feed_format,
         feed_id="urn:letterfeed:master",
         title="LetterFeed: All Newsletters",
         feed_url=feed_url,
         description="A master feed of all your newsletters.",
         base_url=url,
+        entries=entries,
+        is_master_feed=True,
     )
-
-    _add_entries_to_feed(fg, entries, is_master_feed=True)
-
-    return fg.atom_str(pretty=False)
