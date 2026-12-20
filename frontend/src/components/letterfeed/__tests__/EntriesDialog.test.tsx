@@ -158,4 +158,117 @@ describe("EntriesDialog", () => {
     expect(screen.queryByTitle("Preview of Issue #42: AI Compilers")).not.toBeInTheDocument()
     expect(screen.getByTitle("Preview of Issue #41: Rust 2027")).toBeInTheDocument()
   })
+
+  it("ignores stale previewExtractHtml response after switching newsletters", async () => {
+    let resolveStaleExtract!: (value: api.PreviewExtractResponse) => void
+    mockedApi.previewExtractHtml.mockImplementationOnce(
+      () =>
+        new Promise<api.PreviewExtractResponse>((resolve) => {
+          resolveStaleExtract = resolve
+        })
+    )
+
+    const secondNewsletter: api.Newsletter = {
+      ...mockNewsletter,
+      id: "nl-2",
+      name: "Systems Monthly",
+      slug: "systems-monthly",
+    }
+    const secondEntries: api.Entry[] = [
+      {
+        id: "e-1",
+        newsletter_id: "nl-2",
+        subject: "Issue #1: Memory Allocators",
+        body: "<p>Second newsletter original body</p>",
+        message_id: "<msg-1@systems.example.com>",
+        received_at: "2026-12-19T12:00:00Z",
+      },
+    ]
+
+    mockedApi.getNewsletterEntries
+      .mockResolvedValueOnce(mockEntries)
+      .mockResolvedValueOnce(secondEntries)
+
+    const { rerender } = render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Test Readability Extraction/i })).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Test Readability Extraction/i }))
+    expect(mockedApi.previewExtractHtml).toHaveBeenCalledTimes(1)
+
+    rerender(
+      <EntriesDialog
+        newsletter={secondNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTitle("Preview of Issue #1: Memory Allocators")).toHaveAttribute(
+        "srcdoc",
+        "<p>Second newsletter original body</p>"
+      )
+    })
+
+    resolveStaleExtract({
+      raw_sanitized: "<div>STALE RAW</div>",
+      extracted: "<article>STALE EXTRACTED</article>",
+    })
+
+    // Flush microtasks and confirm the stale preview did not overwrite the new newsletter entry
+    await waitFor(() => {
+      expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Original HTML")
+      expect(screen.getByTitle("Preview of Issue #1: Memory Allocators")).toHaveAttribute(
+        "srcdoc",
+        "<p>Second newsletter original body</p>"
+      )
+    })
+  })
+
+  it("does not toast stale previewExtractHtml error after closing dialog", async () => {
+    let rejectStaleExtract!: (reason?: unknown) => void
+    mockedApi.previewExtractHtml.mockImplementationOnce(
+      () =>
+        new Promise<api.PreviewExtractResponse>((_, reject) => {
+          rejectStaleExtract = reject
+        })
+    )
+
+    const { rerender } = render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Test Readability Extraction/i })).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Test Readability Extraction/i }))
+
+    rerender(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={false}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    rejectStaleExtract(new Error("Late failure"))
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(mockedToast.error).not.toHaveBeenCalled()
+  })
 })

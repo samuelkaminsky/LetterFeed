@@ -1,4 +1,16 @@
-import { AlertCircle, CheckCircle2, Clock, Loader2 } from "lucide-react"
+"use client"
+
+import { useState } from "react"
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  History,
+  Loader2,
+} from "lucide-react"
+import { Button } from "@/components/ui/button"
 import type { SyncStatus } from "@/lib/api"
 import { formatDateTime } from "@/lib/utils"
 
@@ -7,12 +19,16 @@ interface SyncStatusBarProps {
 }
 
 export function SyncStatusBar({ status }: SyncStatusBarProps) {
+  const [showHistory, setShowHistory] = useState(false)
+
   if (!status) {
     return null
   }
 
   const isError = status.last_status === "error"
   const isRunning = status.is_running
+  const recentRuns = status.recent_runs ?? []
+  const hasHistory = recentRuns.length > 0
 
   return (
     <section aria-label="Email sync status" className="mb-6 space-y-2">
@@ -63,6 +79,26 @@ export function SyncStatusBar({ status }: SyncStatusBarProps) {
             </span>
           </span>
         )}
+
+        {hasHistory && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => setShowHistory((prev) => !prev)}
+            aria-expanded={showHistory}
+            aria-controls="sync-run-history"
+            className="ml-auto h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>History</span>
+            {showHistory ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+          </Button>
+        )}
       </div>
 
       {isError && status.last_error && (
@@ -72,6 +108,46 @@ export function SyncStatusBar({ status }: SyncStatusBarProps) {
         >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           <span className="break-words">{status.last_error}</span>
+        </div>
+      )}
+
+      {hasHistory && showHistory && (
+        <div
+          id="sync-run-history"
+          className="rounded-lg border border-border bg-card divide-y divide-border text-xs"
+        >
+          {recentRuns.map((run, index) => {
+            const runFailed = run.status === "error"
+            return (
+              <div
+                key={run.id ?? `${run.started_at}-${index}`}
+                className="flex flex-col gap-1 px-4 py-2"
+              >
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                    {runFailed ? (
+                      <>
+                        <AlertCircle className="w-3.5 h-3.5 text-destructive shrink-0" />
+                        <span className="text-destructive">Error</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5 text-green-600 dark:text-green-400 shrink-0" />
+                        <span>Success</span>
+                      </>
+                    )}
+                  </span>
+                  <span>{formatDateTime(run.started_at)}</span>
+                  <span>
+                    {run.emails_processed} email{run.emails_processed === 1 ? "" : "s"} processed
+                  </span>
+                </div>
+                {runFailed && run.error && (
+                  <p className="text-destructive break-words pl-5">{run.error}</p>
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
     </section>

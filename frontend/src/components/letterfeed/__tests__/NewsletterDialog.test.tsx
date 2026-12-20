@@ -13,6 +13,7 @@ jest.mock("@/lib/api", () => ({
   updateNewsletter: jest.fn(),
   deleteNewsletter: jest.fn(),
   rotateNewsletterId: jest.fn(),
+  backfillNewsletter: jest.fn(),
 }))
 
 jest.mock("sonner", () => ({
@@ -357,6 +358,77 @@ describe("NewsletterDialog", () => {
         expect(handleSuccess).toHaveBeenCalledTimes(1)
         expect(handleOpenChange).toHaveBeenCalledWith(false)
       })
+    })
+
+    it("backfills recent emails, disables actions while in flight, and summarizes counts", async () => {
+      let resolveBackfill!: (value: api.BackfillResponse) => void
+      mockedApi.backfillNewsletter.mockImplementationOnce(
+        () =>
+          new Promise<api.BackfillResponse>((resolve) => {
+            resolveBackfill = resolve
+          })
+      )
+
+      render(
+        <NewsletterDialog
+          newsletter={mockNewsletter}
+          isOpen={true}
+          folderOptions={["INBOX", "Archive"]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      const daysInput = screen.getByLabelText("Days")
+      const limitInput = screen.getByLabelText("Max Emails")
+      expect(daysInput).toHaveValue(7)
+      expect(limitInput).toHaveValue(10)
+
+      fireEvent.change(daysInput, { target: { value: "14" } })
+      fireEvent.change(limitInput, { target: { value: "25" } })
+      fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
+
+      expect(screen.getByRole("button", { name: /Backfilling/i })).toBeDisabled()
+      expect(screen.getByRole("button", { name: /Save Changes/i })).toBeDisabled()
+      expect(screen.getByRole("button", { name: /Cancel/i })).toBeDisabled()
+      expect(screen.getByRole("button", { name: /Delete Newsletter/i })).toBeDisabled()
+
+      resolveBackfill({ checked: 12, ingested: 3, skipped_existing: 9 })
+
+      await waitFor(() => {
+        expect(mockedApi.backfillNewsletter).toHaveBeenCalledWith("1", {
+          days: 14,
+          limit: 25,
+        })
+        expect(mockedToast.success).toHaveBeenCalledWith(
+          "Backfill complete: checked 12, ingested 3, skipped 9 existing."
+        )
+        expect(handleSuccess).toHaveBeenCalledTimes(1)
+        expect(handleOpenChange).not.toHaveBeenCalled()
+      })
+    })
+
+    it("validates backfill days and max emails bounds before calling API", async () => {
+      render(
+        <NewsletterDialog
+          newsletter={mockNewsletter}
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      fireEvent.change(screen.getByLabelText("Days"), { target: { value: "91" } })
+      fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
+      expect(mockedApi.backfillNewsletter).not.toHaveBeenCalled()
+      expect(mockedToast.error).toHaveBeenCalledWith("Days must be a whole number between 1 and 90.")
+
+      fireEvent.change(screen.getByLabelText("Days"), { target: { value: "7" } })
+      fireEvent.change(screen.getByLabelText("Max Emails"), { target: { value: "0" } })
+      fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
+      expect(mockedApi.backfillNewsletter).not.toHaveBeenCalled()
+      expect(mockedToast.error).toHaveBeenCalledWith("Max emails must be a whole number between 1 and 50.")
     })
   })
 })

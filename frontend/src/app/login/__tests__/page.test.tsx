@@ -95,8 +95,24 @@ describe("LoginPage", () => {
 
     resolveLogin()
     await waitFor(() => {
-      expect(login).toHaveBeenCalledWith("test-user", "test-password")
+      expect(login).toHaveBeenCalledWith("test-user", "test-password", false)
       expect(screen.getByRole("button", { name: "Sign In" })).toBeEnabled()
+    })
+  })
+
+  it("passes rememberMe=true when Remember me checkbox is checked", async () => {
+    login.mockResolvedValueOnce(undefined)
+    render(<LoginPage />)
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "test-user" } })
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "test-password" } })
+    const checkbox = screen.getByLabelText("Remember me (7 days)")
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    expect(checkbox).toBeChecked()
+    fireEvent.click(screen.getByRole("button", { name: "Sign In" }))
+
+    await waitFor(() => {
+      expect(login).toHaveBeenCalledWith("test-user", "test-password", true)
     })
   })
 

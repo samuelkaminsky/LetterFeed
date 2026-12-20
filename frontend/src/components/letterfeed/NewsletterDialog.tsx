@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label"
 import { Plus, RefreshCw } from "lucide-react"
 import {
   Newsletter,
+  backfillNewsletter,
   createNewsletter,
   updateNewsletter,
   deleteNewsletter,
@@ -81,9 +82,12 @@ export function NewsletterDialog({
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
   const [isConfirmingRotate, setIsConfirmingRotate] = useState(false)
   const [isRotating, setIsRotating] = useState(false)
+  const [backfillDays, setBackfillDays] = useState("7")
+  const [backfillLimit, setBackfillLimit] = useState("10")
+  const [isBackfilling, setIsBackfilling] = useState(false)
   const [touchedEmails, setTouchedEmails] = useState<boolean[]>([])
 
-  const isBusy = isSubmitting || isRotating
+  const isBusy = isSubmitting || isRotating || isBackfilling
 
   // Reset the form whenever the dialog opens or the edited newsletter changes.
   // Done during render (React's "adjusting state on prop change" pattern)
@@ -97,6 +101,9 @@ export function NewsletterDialog({
       setIsConfirmingRotate(false)
       setIsSubmitting(false)
       setIsRotating(false)
+      setBackfillDays("7")
+      setBackfillLimit("10")
+      setIsBackfilling(false)
       setTouchedEmails([])
     }
   }
@@ -203,6 +210,39 @@ export function NewsletterDialog({
       console.error("Failed to delete newsletter:", error)
     } finally {
       setIsSubmitting(false)
+    }
+  }
+
+  const handleBackfill = async () => {
+    if (!isEditMode) return
+    const parsedDays = backfillDays.trim() === "" ? Number.NaN : Number(backfillDays)
+    const parsedLimit = backfillLimit.trim() === "" ? Number.NaN : Number(backfillLimit)
+    if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 90) {
+      toast.error("Days must be a whole number between 1 and 90.")
+      return
+    }
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 50) {
+      toast.error("Max emails must be a whole number between 1 and 50.")
+      return
+    }
+
+    setIsBackfilling(true)
+    try {
+      const result = await backfillNewsletter(newsletter.id, {
+        days: parsedDays,
+        limit: parsedLimit,
+      })
+      toast.success(
+        `Backfill complete: checked ${result.checked}, ingested ${result.ingested}, skipped ${result.skipped_existing} existing.`
+      )
+      onSuccess()
+    } catch (error) {
+      console.error("Failed to backfill newsletter emails:", error)
+      if (!isToastedError(error)) {
+        toast.error(error instanceof Error ? error.message : "Failed to backfill emails.")
+      }
+    } finally {
+      setIsBackfilling(false)
     }
   }
 
@@ -425,6 +465,59 @@ export function NewsletterDialog({
             />
             <Label htmlFor="extract-content">Extract main content from emails</Label>
           </div>
+
+          {isEditMode && (
+            <div className="space-y-2 border-t border-border pt-3">
+              <div className="space-y-1">
+                <h4 className="text-sm font-medium">Backfill Recent Emails</h4>
+                <p className="text-xs text-muted-foreground">
+                  Re-scan your mailbox to import recent missed issues for this newsletter.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="space-y-1 w-24">
+                  <Label htmlFor="backfill-days" className="text-xs">
+                    Days
+                  </Label>
+                  <Input
+                    id="backfill-days"
+                    type="number"
+                    min={1}
+                    max={90}
+                    value={backfillDays}
+                    onChange={(e) => setBackfillDays(e.target.value)}
+                    disabled={isBusy}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="space-y-1 w-28">
+                  <Label htmlFor="backfill-limit" className="text-xs">
+                    Max Emails
+                  </Label>
+                  <Input
+                    id="backfill-limit"
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={backfillLimit}
+                    onChange={(e) => setBackfillLimit(e.target.value)}
+                    disabled={isBusy}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleBackfill}
+                  disabled={isBusy}
+                  className="h-8 text-xs ml-auto"
+                >
+                  {isBackfilling ? "Backfilling..." : "Backfill Recent Emails"}
+                </Button>
+              </div>
+            </div>
+          )}
 
           {isEditMode && (
             <div className="space-y-2 border-t border-border pt-3">

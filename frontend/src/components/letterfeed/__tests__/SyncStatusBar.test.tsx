@@ -1,5 +1,5 @@
 import React from "react"
-import { render, screen } from "@testing-library/react"
+import { render, screen, fireEvent } from "@testing-library/react"
 import "@testing-library/jest-dom"
 import { SyncStatusBar } from "../SyncStatusBar"
 import type { SyncStatus } from "@/lib/api"
@@ -26,6 +26,7 @@ describe("SyncStatusBar", () => {
     expect(screen.getByText("Never")).toBeInTheDocument()
     expect(screen.queryByText(/Next check:/)).not.toBeInTheDocument()
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /History/i })).not.toBeInTheDocument()
   })
 
   it("renders running state while syncing", () => {
@@ -69,5 +70,50 @@ describe("SyncStatusBar", () => {
     )
     expect(screen.getByText("Last sync failed")).toBeInTheDocument()
     expect(screen.getByRole("alert")).toHaveTextContent("IMAP authentication failed")
+  })
+
+  it("toggles collapsible recent sync run history when recent_runs is non-empty", () => {
+    render(
+      <SyncStatusBar
+        status={{
+          ...baseStatus,
+          last_status: "success",
+          recent_runs: [
+            {
+              id: 1,
+              started_at: "2026-12-18T14:30:00Z",
+              finished_at: "2026-12-18T14:30:05Z",
+              status: "success",
+              emails_processed: 1,
+              error: null,
+            },
+            {
+              id: 2,
+              started_at: "2026-12-18T14:00:00Z",
+              finished_at: "2026-12-18T14:00:03Z",
+              status: "error",
+              emails_processed: 0,
+              error: "Connection timed out",
+            },
+          ],
+        }}
+      />
+    )
+
+    const toggleButton = screen.getByRole("button", { name: /History/i })
+    expect(toggleButton).toHaveAttribute("aria-expanded", "false")
+    expect(screen.queryByText("Connection timed out")).not.toBeInTheDocument()
+
+    fireEvent.click(toggleButton)
+    expect(toggleButton).toHaveAttribute("aria-expanded", "true")
+    expect(screen.getByText("Success")).toBeInTheDocument()
+    expect(screen.getByText("1 email processed")).toBeInTheDocument()
+    expect(screen.getByText("Error")).toBeInTheDocument()
+    expect(screen.getByText("0 emails processed")).toBeInTheDocument()
+    expect(screen.getByText("Connection timed out")).toBeInTheDocument()
+
+    fireEvent.click(toggleButton)
+    expect(toggleButton).toHaveAttribute("aria-expanded", "false")
+    expect(screen.queryByText("Connection timed out")).not.toBeInTheDocument()
   })
 })

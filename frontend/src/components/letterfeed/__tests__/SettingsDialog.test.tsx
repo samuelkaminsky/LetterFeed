@@ -304,4 +304,65 @@ describe("SettingsDialog", () => {
     expect(backupLink).toHaveAttribute("href", "/api/imap/backup")
     expect(backupLink).toHaveAttribute("download")
   })
+
+  it("renders IMAP port and STARTTLS controls, respects locked_fields, and submits custom values", async () => {
+    const customSettings: Settings = {
+      ...mockSettings,
+      imap_port: 143,
+      imap_use_starttls: true,
+      locked_fields: [],
+    }
+    mockedApi.updateSettings.mockResolvedValueOnce(customSettings)
+
+    const { rerender } = render(
+      <SettingsDialog
+        settings={customSettings}
+        folderOptions={mockFolderOptions}
+        isOpen={true}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+
+    const portInput = screen.getByLabelText(/IMAP Port/i)
+    const starttlsCheckbox = screen.getByLabelText(/Use STARTTLS/i)
+    expect(portInput).toHaveValue(143)
+    expect(portInput).toHaveAttribute("min", "1")
+    expect(portInput).toHaveAttribute("max", "65535")
+    expect(starttlsCheckbox).toBeChecked()
+    expect(screen.getByText("993 (SSL) / 143 (STARTTLS)")).toBeInTheDocument()
+
+    fireEvent.change(portInput, { target: { value: "1143" } })
+    fireEvent.click(starttlsCheckbox)
+    fireEvent.click(screen.getByRole("button", { name: /Save Settings/i }))
+
+    await waitFor(() => {
+      expect(mockedApi.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          imap_port: 1143,
+          imap_use_starttls: false,
+        })
+      )
+    })
+
+    rerender(
+      <SettingsDialog
+        settings={{
+          ...mockSettings,
+          imap_port: undefined,
+          imap_use_starttls: undefined,
+          locked_fields: ["imap_port", "imap_use_starttls"],
+        }}
+        folderOptions={mockFolderOptions}
+        isOpen={true}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+
+    expect(screen.getByLabelText(/IMAP Port/i)).toHaveValue(993)
+    expect(screen.getByLabelText(/IMAP Port/i)).toBeDisabled()
+    expect(screen.getByLabelText(/Use STARTTLS/i)).not.toBeChecked()
+    expect(screen.getByLabelText(/Use STARTTLS/i)).toBeDisabled()
+  })
 })

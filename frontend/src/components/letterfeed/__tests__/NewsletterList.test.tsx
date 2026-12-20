@@ -160,6 +160,27 @@ describe("NewsletterList", () => {
     })
   })
 
+  it("omits token from copied tag feed URL when auth is disabled", async () => {
+    render(
+      <NewsletterList
+        newsletters={mockNewsletters}
+        onEditNewsletter={() => {}}
+        masterFeedToken="master-xyz"
+        isAuthEnabled={false}
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "tech" }))
+    fireEvent.click(screen.getByRole("button", { name: /Copy Tag Feed URL/i }))
+
+    await waitFor(() => {
+      expect(navigator.clipboard.writeText).toHaveBeenCalledTimes(1)
+      const copiedUrl = (navigator.clipboard.writeText as jest.Mock).mock.calls[0][0]
+      expect(copiedUrl).toContain("/api/feeds/tag/tech")
+      expect(copiedUrl).not.toContain("token=")
+    })
+  })
+
   it("sorts by name, most recent, and most entries", () => {
     render(
       <NewsletterList

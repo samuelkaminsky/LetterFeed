@@ -112,7 +112,10 @@ export function NewsletterList({
 
   const handleCopyTagFeedUrl = async () => {
     if (!effectiveSelectedTag) return
-    const url = toAbsoluteUrl(getTagFeedUrl(effectiveSelectedTag, masterFeedToken), origin)
+    const url = toAbsoluteUrl(
+      getTagFeedUrl(effectiveSelectedTag, masterFeedToken, "atom", isAuthEnabled),
+      origin
+    )
     try {
       await navigator.clipboard.writeText(url)
       setCopiedTag(true)

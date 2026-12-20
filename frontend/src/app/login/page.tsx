@@ -4,6 +4,7 @@ import type React from "react"
 import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import Image from "next/image"
@@ -15,6 +16,7 @@ import { LoadingSpinner } from "@/components/letterfeed/LoadingSpinner"
 export default function LoginPage() {
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
+  const [rememberMe, setRememberMe] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const { login, isAuthenticated, isLoading } = useAuth()
   const router = useRouter()
@@ -35,7 +37,7 @@ export default function LoginPage() {
 
     setIsSubmitting(true)
     try {
-      await login(username, password)
+      await login(username, password, rememberMe)
     } catch {
       // The error is already toasted by the API layer,
     } finally {
@@ -95,6 +97,17 @@ export default function LoginPage() {
                   placeholder="Enter your password"
                   disabled={isSubmitting}
                 />
+              </div>
+              <div className="flex items-center space-x-2">
+                <Checkbox
+                  id="remember-me"
+                  checked={rememberMe}
+                  onCheckedChange={(checked) => setRememberMe(checked === true)}
+                  disabled={isSubmitting}
+                />
+                <Label htmlFor="remember-me" className="text-sm font-normal">
+                  Remember me (7 days)
+                </Label>
               </div>
 
               <Button type="submit" className="w-full" disabled={isSubmitting}>
