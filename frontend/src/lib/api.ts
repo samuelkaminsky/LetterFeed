@@ -17,6 +17,7 @@ export interface Entry {
     body: string;
     message_id: string;
     received_at: string;
+    url?: string | null;
 }
 
 export interface SyncRun {
@@ -51,6 +52,66 @@ export interface PreviewExtractResponse {
     extracted: string;
 }
 
+export interface DiscoveredSender {
+    email: string;
+    name: string;
+    count: number;
+    latest_subject: string;
+    latest_date: string | null;
+    list_id: string | null;
+    has_unsubscribe: boolean;
+}
+
+export interface DiscoverSendersResponse {
+    folder: string;
+    scanned_messages: number;
+    candidates: DiscoveredSender[];
+}
+
+export interface DatabaseStats {
+    database_size_bytes: number | null;
+    total_newsletters: number;
+    active_newsletters: number;
+    paused_newsletters: number;
+    total_entries: number;
+    oldest_entry_at: string | null;
+    newest_entry_at: string | null;
+    feed_retention_days: number | null;
+}
+
+export interface NewsletterConfigItem {
+    name: string;
+    slug?: string | null;
+    is_active?: boolean;
+    sender_emails: string[];
+    search_folder?: string | null;
+    move_to_folder?: string | null;
+    mark_as_read?: boolean | null;
+    keep_in_folder?: boolean;
+    extract_content?: boolean;
+    tags?: string[];
+    subject_filter?: string | null;
+    list_id_filter?: string | null;
+}
+
+export interface NewsletterExportPayload {
+    version: number;
+    exported_at: string;
+    newsletters: NewsletterConfigItem[];
+}
+
+export interface NewsletterImportResponse {
+    created: number;
+    skipped: number;
+    errors: string[];
+}
+
+export interface ReextractResponse {
+    processed: number;
+    updated: number;
+    failed: number;
+}
+
 export interface Newsletter {
   id: string
   name: string
@@ -58,6 +119,8 @@ export interface Newsletter {
   is_active: boolean
   search_folder?: string | null
   move_to_folder?: string | null
+  mark_as_read?: boolean | null
+  keep_in_folder?: boolean
   extract_content: boolean
   senders: { id: string; email: string }[]
   entries_count: number
@@ -74,6 +137,8 @@ export interface NewsletterCreate {
     sender_emails: string[];
     search_folder?: string | null;
     move_to_folder?: string | null;
+    mark_as_read?: boolean | null;
+    keep_in_folder?: boolean;
     extract_content: boolean;
     tags?: string[];
     subject_filter?: string | null;
@@ -87,6 +152,8 @@ export interface NewsletterUpdate {
     sender_emails: string[];
     search_folder?: string | null;
     move_to_folder?: string | null;
+    mark_as_read?: boolean | null;
+    keep_in_folder?: boolean;
     extract_content: boolean;
     tags?: string[];
     subject_filter?: string | null;
@@ -395,6 +462,41 @@ export async function previewExtractHtml(html: string): Promise<PreviewExtractRe
     }, "Failed to preview content extraction");
 }
 
+export async function reextractNewsletterEntries(id: string): Promise<ReextractResponse> {
+    return fetcher<ReextractResponse>(
+        `${API_BASE_URL}/newsletters/${encodeURIComponent(id)}/reextract-entries`,
+        {
+            method: 'POST',
+        },
+        "Failed to re-extract newsletter entries"
+    );
+}
+
+export async function exportNewsletterConfig(): Promise<NewsletterExportPayload> {
+    return fetcher<NewsletterExportPayload>(
+        `${API_BASE_URL}/newsletters/export`,
+        {},
+        "Failed to export newsletter configuration"
+    );
+}
+
+export async function importNewsletterConfig(
+    newsletters: NewsletterConfigItem[],
+    skipExisting: boolean = true
+): Promise<NewsletterImportResponse> {
+    return fetcher<NewsletterImportResponse>(
+        `${API_BASE_URL}/newsletters/import`,
+        {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ newsletters, skip_existing: skipExisting }),
+        },
+        "Failed to import newsletter configuration"
+    );
+}
+
 export async function getSettings(): Promise<Settings> {
     return fetcher<Settings>(`${API_BASE_URL}/imap/settings`, {}, "Failed to fetch settings");
 }
@@ -415,6 +517,34 @@ export async function getImapFolders(): Promise<string[]> {
         {},
         "Failed to fetch IMAP folders",
         { returnEmptyArrayOnFailure: true }
+    );
+}
+
+export async function discoverInboxSenders(
+    options: { days?: number; folder?: string | null; limit?: number } = {}
+): Promise<DiscoverSendersResponse> {
+    const params = new URLSearchParams();
+    params.set("days", String(options.days ?? 30));
+    if (options.folder && options.folder.trim()) {
+        params.set("folder", options.folder.trim());
+    }
+    params.set("limit", String(options.limit ?? 50));
+    return fetcher<DiscoverSendersResponse>(
+        `${API_BASE_URL}/imap/discover?${params.toString()}`,
+        {},
+        "Failed to discover senders"
+    );
+}
+
+export async function getDatabaseStats(
+    options: { suppressToast?: boolean } = {}
+): Promise<DatabaseStats> {
+    const { suppressToast = true } = options;
+    return fetcher<DatabaseStats>(
+        `${API_BASE_URL}/imap/stats`,
+        {},
+        "Failed to fetch database stats",
+        { suppressToast }
     );
 }
 

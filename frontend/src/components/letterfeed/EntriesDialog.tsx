@@ -10,11 +10,12 @@ import {
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Loader2, Sparkles, Trash2 } from "lucide-react"
+import { ExternalLink, Loader2, RefreshCw, Sparkles, Trash2 } from "lucide-react"
 import {
   deleteNewsletterEntry,
   getNewsletterEntries,
   previewExtractHtml,
+  reextractNewsletterEntries,
   type Entry,
   type Newsletter,
   type PreviewExtractResponse,
@@ -25,6 +26,18 @@ import { toast } from "sonner"
 const PAGE_SIZE = 20
 
 type PreviewMode = "raw_sanitized" | "extracted"
+
+function isSafeHttpUrl(url?: string | null): url is string {
+  if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+    return false
+  }
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+  } catch {
+    return false
+  }
+}
 
 interface EntriesDialogProps {
   newsletter: Newsletter | null
@@ -50,8 +63,11 @@ export function EntriesDialog({
   const [isExtracting, setIsExtracting] = useState(false)
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
+  const [isConfirmingReextract, setIsConfirmingReextract] = useState(false)
+  const [isReextracting, setIsReextracting] = useState(false)
   const extractRequestIdRef = useRef(0)
   const loadMoreRequestIdRef = useRef(0)
+  const reextractRequestIdRef = useRef(0)
 
   const newsletterId = newsletter?.id ?? null
 
@@ -71,6 +87,8 @@ export function EntriesDialog({
       setIsExtracting(false)
       setIsConfirmingDelete(false)
       setIsDeleting(false)
+      setIsConfirmingReextract(false)
+      setIsReextracting(false)
     }
   }
 
@@ -99,6 +117,7 @@ export function EntriesDialog({
       active = false
       extractRequestIdRef.current += 1
       loadMoreRequestIdRef.current += 1
+      reextractRequestIdRef.current += 1
     }
   }, [isOpen, newsletterId])
 
@@ -126,6 +145,7 @@ export function EntriesDialog({
     }
     setSelectedEntryId(entryId)
     setIsConfirmingDelete(false)
+    setIsConfirmingReextract(false)
   }
 
   const handleLoadMore = async () => {
@@ -176,6 +196,54 @@ export function EntriesDialog({
     } finally {
       if (extractRequestIdRef.current === requestId) {
         setIsExtracting(false)
+      }
+    }
+  }
+
+  const handleReextractAll = async () => {
+    if (!newsletterId || isReextracting) return
+    const requestId = ++reextractRequestIdRef.current
+    extractRequestIdRef.current += 1
+    loadMoreRequestIdRef.current += 1
+    setIsReextracting(true)
+    setIsExtracting(false)
+    setIsLoadingMore(false)
+    try {
+      const result = await reextractNewsletterEntries(newsletterId)
+      if (reextractRequestIdRef.current !== requestId) return
+
+      const failureNote = result.failed > 0 ? `, ${result.failed} failed` : ""
+      const summary = `Re-extracted ${result.updated} of ${result.processed} entries${failureNote}.`
+      if (result.failed > 0) {
+        toast.error(summary)
+      } else {
+        toast.success(summary)
+      }
+
+      setPreviewCache({})
+      setIsConfirmingReextract(false)
+      onEntryDeleted?.()
+
+      const refreshed = await getNewsletterEntries(newsletterId, 0, PAGE_SIZE)
+      if (reextractRequestIdRef.current !== requestId) return
+      setEntries(refreshed)
+      setHasMore(refreshed.length === PAGE_SIZE)
+      setSelectedEntryId((prev) =>
+        prev && refreshed.some((item) => item.id === prev)
+          ? prev
+          : (refreshed[0]?.id ?? null)
+      )
+    } catch (error) {
+      if (reextractRequestIdRef.current !== requestId) return
+      console.error("Failed to re-extract entries:", error)
+      if (!isToastedError(error)) {
+        toast.error(
+          error instanceof Error ? error.message : "Failed to re-extract entries."
+        )
+      }
+    } finally {
+      if (reextractRequestIdRef.current === requestId) {
+        setIsReextracting(false)
       }
     }
   }
@@ -273,9 +341,22 @@ export function EntriesDialog({
                       <h4 className="text-sm font-semibold break-words">
                         {selectedEntry.subject || "(No subject)"}
                       </h4>
-                      <p className="text-xs text-muted-foreground mt-0.5">
-                        {formatDateTime(selectedEntry.received_at)}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-3 mt-0.5">
+                        <p className="text-xs text-muted-foreground">
+                          {formatDateTime(selectedEntry.received_at)}
+                        </p>
+                        {isSafeHttpUrl(selectedEntry.url) && (
+                          <a
+                            href={selectedEntry.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Open original</span>
+                          </a>
+                        )}
+                      </div>
                     </div>
                     <Badge variant="secondary" data-testid="preview-mode-badge">
                       {previewModeLabel}
@@ -289,7 +370,7 @@ export function EntriesDialog({
                         variant="outline"
                         size="sm"
                         onClick={handleTestReadability}
-                        disabled={isExtracting || isDeleting}
+                        disabled={isExtracting || isDeleting || isReextracting}
                       >
                         {isExtracting ? (
                           <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" />
@@ -333,6 +414,46 @@ export function EntriesDialog({
                           </button>
                         </div>
                       )}
+
+                      {isConfirmingReextract ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-medium" role="status">
+                            Re-extract all entries?
+                          </span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setIsConfirmingReextract(false)}
+                            disabled={isReextracting}
+                            autoFocus
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={handleReextractAll}
+                            disabled={isReextracting}
+                          >
+                            {isReextracting ? "Re-extracting..." : "Confirm Re-extract"}
+                          </Button>
+                        </div>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setIsConfirmingDelete(false)
+                            setIsConfirmingReextract(true)
+                          }}
+                          disabled={isExtracting || isDeleting || isReextracting}
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Apply Extraction to All Entries</span>
+                        </Button>
+                      )}
                     </div>
 
                     {isConfirmingDelete ? (
@@ -365,8 +486,11 @@ export function EntriesDialog({
                         type="button"
                         variant="destructive"
                         size="sm"
-                        onClick={() => setIsConfirmingDelete(true)}
-                        disabled={isDeleting}
+                        onClick={() => {
+                          setIsConfirmingReextract(false)
+                          setIsConfirmingDelete(true)
+                        }}
+                        disabled={isDeleting || isReextracting}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Delete Entry</span>

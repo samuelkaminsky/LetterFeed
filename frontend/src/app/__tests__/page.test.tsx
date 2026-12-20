@@ -13,6 +13,8 @@ jest.mock("@/lib/api", () => ({
   getSyncStatus: jest.fn(),
   updateNewsletter: jest.fn(),
   processEmails: jest.fn(),
+  discoverInboxSenders: jest.fn(),
+  backfillNewsletter: jest.fn(),
 }))
 
 jest.mock("@/hooks/useAuth")
@@ -117,5 +119,95 @@ describe("Dashboard Page", () => {
       expect(mockedApi.processEmails).toHaveBeenCalledTimes(1)
       expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(2)
     })
+  })
+
+  it("opens Discover dialog and prefills Add Newsletter dialog on 1-click Add", async () => {
+    mockedApi.discoverInboxSenders.mockResolvedValueOnce({
+      folder: "Newsletters",
+      scanned_messages: 12,
+      candidates: [
+        {
+          email: "hello@substack.example.com",
+          name: "Substack Dispatch",
+          count: 3,
+          latest_subject: "Latest",
+          latest_date: "2026-12-19T12:00:00Z",
+          list_id: "dispatch.example.com",
+          has_unsubscribe: true,
+        },
+      ],
+    })
+
+    render(<HomePage />)
+    await waitFor(() => {
+      expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Discover/i }))
+    await waitFor(() => {
+      expect(screen.getByText("Discover Newsletters")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Scan Inbox/i }))
+    await waitFor(() => {
+      expect(screen.getByText("Substack Dispatch")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /^Add$/i }))
+    await waitFor(() => {
+      expect(screen.getByText("Register New Newsletter")).toBeInTheDocument()
+      expect(screen.getByLabelText(/Newsletter Name/i)).toHaveValue("Substack Dispatch")
+      expect(screen.getByDisplayValue("hello@substack.example.com")).toBeInTheDocument()
+      expect(screen.getByLabelText(/List-ID Filter/i)).toHaveValue("dispatch.example.com")
+    })
+  })
+
+  it("keeps edit dialog open after backfill and preserves mark_as_read and keep_in_folder on pause/resume", async () => {
+    const detailedNewsletter: api.Newsletter = {
+      ...mockNewsletters[0],
+      mark_as_read: false,
+      keep_in_folder: true,
+    }
+    mockedApi.getNewsletters.mockResolvedValue([detailedNewsletter])
+    mockedApi.backfillNewsletter.mockResolvedValueOnce({
+      checked: 4,
+      ingested: 1,
+      skipped_existing: 3,
+    })
+    mockedApi.updateNewsletter.mockResolvedValueOnce({
+      ...detailedNewsletter,
+      is_active: false,
+    })
+
+    render(<HomePage />)
+    await waitFor(() => {
+      expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
+    })
+
+    // Pause preserves mark_as_read and keep_in_folder
+    fireEvent.click(screen.getByRole("button", { name: /Pause Newsletter/i }))
+    await waitFor(() => {
+      expect(mockedApi.updateNewsletter).toHaveBeenCalledWith(
+        "nl-1",
+        expect.objectContaining({
+          is_active: false,
+          mark_as_read: false,
+          keep_in_folder: true,
+        })
+      )
+    })
+
+    // Edit backfill refreshes dashboard data without closing the edit dialog
+    fireEvent.click(screen.getByRole("button", { name: /Edit Newsletter/i }))
+    await waitFor(() => {
+      expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
+    await waitFor(() => {
+      expect(mockedApi.backfillNewsletter).toHaveBeenCalledTimes(1)
+      expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(3)
+    })
+    expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
   })
 })

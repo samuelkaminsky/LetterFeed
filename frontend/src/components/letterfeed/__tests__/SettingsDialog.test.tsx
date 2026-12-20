@@ -11,6 +11,9 @@ jest.mock("@/lib/api", () => ({
   ...jest.requireActual("@/lib/api"),
   updateSettings: jest.fn(),
   testImapConnection: jest.fn(),
+  getDatabaseStats: jest.fn(),
+  exportNewsletterConfig: jest.fn(),
+  importNewsletterConfig: jest.fn(),
 }))
 
 // Mock the toast module
@@ -22,6 +25,17 @@ jest.mock("sonner", () => ({
 }))
 
 const mockedApi = api as jest.Mocked<typeof api>
+
+const mockStats: api.DatabaseStats = {
+  database_size_bytes: 2 * 1024 * 1024,
+  total_newsletters: 4,
+  active_newsletters: 3,
+  paused_newsletters: 1,
+  total_entries: 120,
+  oldest_entry_at: "2026-10-01T12:00:00Z",
+  newest_entry_at: "2026-12-20T12:00:00Z",
+  feed_retention_days: 90,
+}
 
 const mockSettings: Settings = {
   id: 1,
@@ -47,6 +61,7 @@ describe("SettingsDialog", () => {
   beforeEach(() => {
     jest.clearAllMocks()
     consoleError.mockClear()
+    mockedApi.getDatabaseStats.mockResolvedValue(mockStats)
   })
 
   afterAll(() => {
@@ -364,5 +379,164 @@ describe("SettingsDialog", () => {
     expect(screen.getByLabelText(/IMAP Port/i)).toBeDisabled()
     expect(screen.getByLabelText(/Use STARTTLS/i)).not.toBeChecked()
     expect(screen.getByLabelText(/Use STARTTLS/i)).toBeDisabled()
+  })
+
+  it("renders database stats under Backup & Storage", async () => {
+    const { rerender } = render(
+      <SettingsDialog
+        settings={mockSettings}
+        folderOptions={mockFolderOptions}
+        isOpen={true}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+
+    expect(screen.getByText("Backup & Storage")).toBeInTheDocument()
+    await waitFor(() => {
+      expect(mockedApi.getDatabaseStats).toHaveBeenCalledWith({ suppressToast: true })
+      expect(screen.getByText("2.00 MB")).toBeInTheDocument()
+      expect(screen.getByText("3 active / 1 paused")).toBeInTheDocument()
+      expect(screen.getByText("120")).toBeInTheDocument()
+      expect(screen.getByText("90 days")).toBeInTheDocument()
+    })
+
+    mockedApi.getDatabaseStats.mockResolvedValueOnce({
+      ...mockStats,
+      database_size_bytes: 1536,
+      oldest_entry_at: null,
+      feed_retention_days: null,
+    })
+    rerender(
+      <SettingsDialog
+        settings={mockSettings}
+        folderOptions={mockFolderOptions}
+        isOpen={false}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+    rerender(
+      <SettingsDialog
+        settings={mockSettings}
+        folderOptions={mockFolderOptions}
+        isOpen={true}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText("1.5 KB")).toBeInTheDocument()
+      expect(screen.getByText("None")).toBeInTheDocument()
+      expect(screen.getByText("Unlimited")).toBeInTheDocument()
+    })
+  })
+
+  it("exports newsletter config JSON as letterfeed-config.json", async () => {
+    mockedApi.exportNewsletterConfig.mockResolvedValueOnce({
+      version: 1,
+      exported_at: "2026-12-20T00:00:00Z",
+      newsletters: [{ name: "Daily", sender_emails: ["daily@example.com"] }],
+    })
+    const createObjectURL = jest.fn(() => "blob:config")
+    const revokeObjectURL = jest.fn()
+    Object.assign(URL, { createObjectURL, revokeObjectURL })
+    const click = jest
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        expect(this.download).toBe("letterfeed-config.json")
+        expect(this.href).toBe("blob:config")
+      })
+
+    try {
+      render(
+        <SettingsDialog
+          settings={mockSettings}
+          folderOptions={mockFolderOptions}
+          isOpen={true}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      fireEvent.click(screen.getByRole("button", { name: /Export Config \(JSON\)/i }))
+
+      await waitFor(() => {
+        expect(mockedApi.exportNewsletterConfig).toHaveBeenCalledTimes(1)
+        expect(click).toHaveBeenCalledTimes(1)
+        expect(revokeObjectURL).toHaveBeenCalledWith("blob:config")
+        expect(toast.success).toHaveBeenCalledWith("Exported 1 newsletter(s).")
+      })
+    } finally {
+      click.mockRestore()
+    }
+  })
+
+  it("imports newsletter config JSON from object and array payloads and rejects invalid files", async () => {
+    mockedApi.importNewsletterConfig
+      .mockResolvedValueOnce({ created: 1, skipped: 0, errors: [] })
+      .mockResolvedValueOnce({ created: 0, skipped: 1, errors: ["Bad entry"] })
+
+    render(
+      <SettingsDialog
+        settings={mockSettings}
+        folderOptions={mockFolderOptions}
+        isOpen={true}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+
+    const input = screen.getByTestId("import-config-input") as HTMLInputElement
+
+    // Invalid JSON
+    const badJsonFile = new File(["not json"], "bad.json", {
+      type: "application/json",
+    })
+    fireEvent.change(input, { target: { files: [badJsonFile] } })
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith("Invalid JSON file.")
+    })
+    expect(mockedApi.importNewsletterConfig).not.toHaveBeenCalled()
+
+    // Valid JSON, invalid shape
+    const badShapeFile = new File([JSON.stringify({ wrong: true })], "bad-shape.json", {
+      type: "application/json",
+    })
+    fireEvent.change(input, { target: { files: [badShapeFile] } })
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(
+        "Invalid config file: expected a JSON array or an object with a newsletters array."
+      )
+    })
+    expect(mockedApi.importNewsletterConfig).not.toHaveBeenCalled()
+
+    // Export envelope format
+    const validItems = [{ name: "Weekly", sender_emails: ["weekly@example.com"] }]
+    const envelopeFile = new File(
+      [JSON.stringify({ version: 1, exported_at: "2026-12-20T00:00:00Z", newsletters: validItems })],
+      "config.json",
+      { type: "application/json" }
+    )
+    fireEvent.change(input, { target: { files: [envelopeFile] } })
+    await waitFor(() => {
+      expect(mockedApi.importNewsletterConfig).toHaveBeenCalledWith(validItems, true)
+      expect(toast.success).toHaveBeenCalledWith("Imported 1 created, 0 skipped.")
+      expect(handleSuccess).toHaveBeenCalledTimes(1)
+    })
+
+    // Raw array format with partial error
+    const arrayFile = new File([JSON.stringify(validItems)], "array.json", {
+      type: "application/json",
+    })
+    fireEvent.change(input, { target: { files: [arrayFile] } })
+    await waitFor(() => {
+      expect(mockedApi.importNewsletterConfig).toHaveBeenCalledTimes(2)
+      expect(toast.error).toHaveBeenCalledWith(
+        "Imported 0 created, 1 skipped, 1 error(s): Bad entry."
+      )
+      expect(handleSuccess).toHaveBeenCalledTimes(2)
+    })
   })
 })

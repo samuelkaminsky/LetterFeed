@@ -205,7 +205,7 @@ export function MasterFeedCard({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => downloadOpml(newsletters, origin, isAuthEnabled)}
+              onClick={() => downloadOpml(newsletters, origin, isAuthEnabled, format)}
               className="h-8 text-xs flex items-center gap-1.5 font-medium self-end sm:self-auto shrink-0"
             >
               <Download className="w-3.5 h-3.5 text-neutral-500" />

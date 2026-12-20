@@ -90,6 +90,8 @@ describe("NewsletterDialog", () => {
           sender_emails: ["test@example.com"],
           search_folder: null,
           move_to_folder: null,
+          mark_as_read: null,
+          keep_in_folder: false,
           extract_content: false,
           tags: ["tech", "ai"],
           subject_filter: "Digest",
@@ -274,6 +276,8 @@ describe("NewsletterDialog", () => {
           sender_emails: ["current@example.com"],
           search_folder: null,
           move_to_folder: null,
+          mark_as_read: null,
+          keep_in_folder: false,
           extract_content: false,
           tags: ["tech"],
           subject_filter: "Weekly",
@@ -429,6 +433,90 @@ describe("NewsletterDialog", () => {
       fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
       expect(mockedApi.backfillNewsletter).not.toHaveBeenCalled()
       expect(mockedToast.error).toHaveBeenCalledWith("Max emails must be a whole number between 1 and 50.")
+    })
+
+    it("prefills create mode from initialValues and submits mark_as_read and keep_in_folder", async () => {
+      mockedApi.createNewsletter.mockResolvedValueOnce({
+        ...mockNewsletter,
+        id: "new-1",
+      })
+
+      render(
+        <NewsletterDialog
+          initialValues={{
+            name: "Discovered Digest",
+            sender_emails: ["digest@example.com"],
+            list_id_filter: "digest.example.com",
+            search_folder: "Newsletters",
+            move_to_folder: "Archive",
+            mark_as_read: false,
+            keep_in_folder: false,
+          }}
+          isOpen={true}
+          folderOptions={["INBOX", "Newsletters", "Archive"]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      expect(screen.getByLabelText(/Newsletter Name/i)).toHaveValue("Discovered Digest")
+      expect(screen.getByDisplayValue("digest@example.com")).toBeInTheDocument()
+      expect(screen.getByLabelText(/List-ID Filter/i)).toHaveValue("digest.example.com")
+      expect(screen.getByLabelText(/Move To Folder/i)).toBeEnabled()
+
+      const keepCheckbox = screen.getByLabelText(/Keep in search folder/i)
+      expect(keepCheckbox).not.toBeChecked()
+      fireEvent.click(keepCheckbox)
+      expect(keepCheckbox).toBeChecked()
+      expect(screen.getByLabelText(/Move To Folder/i)).toBeDisabled()
+
+      fireEvent.click(screen.getByRole("button", { name: /Register Newsletter/i }))
+
+      await waitFor(() => {
+        expect(mockedApi.createNewsletter).toHaveBeenCalledWith(
+          expect.objectContaining({
+            name: "Discovered Digest",
+            sender_emails: ["digest@example.com"],
+            list_id_filter: "digest.example.com",
+            search_folder: "Newsletters",
+            move_to_folder: null,
+            mark_as_read: false,
+            keep_in_folder: true,
+          })
+        )
+      })
+    })
+
+    it("calls onBackfillSuccess instead of onSuccess when provided", async () => {
+      const handleBackfillSuccess = jest.fn()
+      mockedApi.backfillNewsletter.mockResolvedValueOnce({
+        checked: 3,
+        ingested: 2,
+        skipped_existing: 1,
+      })
+
+      render(
+        <NewsletterDialog
+          newsletter={{ ...mockNewsletter, mark_as_read: true, keep_in_folder: true }}
+          isOpen={true}
+          folderOptions={["INBOX", "Archive"]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+          onBackfillSuccess={handleBackfillSuccess}
+        />
+      )
+
+      expect(screen.getByLabelText(/Keep in search folder/i)).toBeChecked()
+      expect(screen.getByLabelText(/Move To Folder/i)).toBeDisabled()
+      expect(screen.getByLabelText(/Mark as Read/i)).toHaveTextContent("Always mark as read")
+
+      fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
+
+      await waitFor(() => {
+        expect(handleBackfillSuccess).toHaveBeenCalledTimes(1)
+        expect(handleSuccess).not.toHaveBeenCalled()
+        expect(handleOpenChange).not.toHaveBeenCalled()
+      })
     })
   })
 })

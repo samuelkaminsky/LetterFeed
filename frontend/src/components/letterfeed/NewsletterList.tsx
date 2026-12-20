@@ -2,7 +2,7 @@
 
 import { useState } from "react"
 import { Check, Copy, Search } from "lucide-react"
-import { getTagFeedUrl, type Newsletter } from "@/lib/api"
+import { getTagFeedUrl, type FeedFormat, type Newsletter } from "@/lib/api"
 import { normalizeTags } from "@/lib/utils"
 import { toAbsoluteUrl, useOrigin } from "@/hooks/useOrigin"
 import { Button } from "@/components/ui/button"
@@ -17,6 +17,12 @@ const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "active", label: "Active" },
   { value: "paused", label: "Paused" },
+]
+
+const FEED_FORMATS: { value: FeedFormat; label: string }[] = [
+  { value: "atom", label: "Atom" },
+  { value: "rss", label: "RSS" },
+  { value: "json", label: "JSON" },
 ]
 
 interface NewsletterListProps {
@@ -72,6 +78,7 @@ export function NewsletterList({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all")
   const [sortBy, setSortBy] = useState<SortOption>("name")
   const [selectedTag, setSelectedTag] = useState<string | null>(null)
+  const [tagFormat, setTagFormat] = useState<FeedFormat>("atom")
   const [copiedTag, setCopiedTag] = useState(false)
 
   if (newsletters.length === 0) {
@@ -113,7 +120,7 @@ export function NewsletterList({
   const handleCopyTagFeedUrl = async () => {
     if (!effectiveSelectedTag) return
     const url = toAbsoluteUrl(
-      getTagFeedUrl(effectiveSelectedTag, masterFeedToken, "atom", isAuthEnabled),
+      getTagFeedUrl(effectiveSelectedTag, masterFeedToken, tagFormat, isAuthEnabled),
       origin
     )
     try {
@@ -222,20 +229,39 @@ export function NewsletterList({
               })}
             </div>
             {effectiveSelectedTag && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={handleCopyTagFeedUrl}
-                className="h-7 text-xs shrink-0"
-              >
-                {copiedTag ? (
-                  <Check className="w-3.5 h-3.5 text-green-500 mr-1.5" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5 mr-1.5" />
-                )}
-                Copy Tag Feed URL
-              </Button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <select
+                  aria-label="Tag feed format"
+                  value={tagFormat}
+                  onChange={(e) => {
+                    const value = e.target.value
+                    if (value === "atom" || value === "rss" || value === "json") {
+                      setTagFormat(value)
+                    }
+                  }}
+                  className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {FEED_FORMATS.map(({ value, label }) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleCopyTagFeedUrl}
+                  className="h-7 text-xs shrink-0"
+                >
+                  {copiedTag ? (
+                    <Check className="w-3.5 h-3.5 text-green-500 mr-1.5" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 mr-1.5" />
+                  )}
+                  Copy Tag Feed URL
+                </Button>
+              </div>
             )}
           </div>
         )}
