@@ -183,7 +183,7 @@ class Newsletter(NewsletterBase):
 class PreviewExtractRequest(BaseModel):
     """Request body for previewing HTML sanitization and readability extraction."""
 
-    html: str
+    html: str = Field(..., max_length=500_000)
 
 
 class PreviewExtractResponse(BaseModel):
@@ -191,6 +191,21 @@ class PreviewExtractResponse(BaseModel):
 
     raw_sanitized: str
     extracted: str
+
+
+class BackfillRequest(BaseModel):
+    """Request body for backfilling recent emails from IMAP."""
+
+    days: int = Field(default=7, ge=1, le=90)
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+class BackfillResponse(BaseModel):
+    """Response body summarizing an IMAP email backfill run."""
+
+    checked: int
+    ingested: int
+    skipped_existing: int
 
 
 class DeleteEntryResponse(BaseModel):

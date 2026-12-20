@@ -11,6 +11,10 @@ class Settings(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     imap_server: Mapped[str | None] = mapped_column(String, nullable=True, default="")
+    imap_port: Mapped[int | None] = mapped_column(Integer, default=993, nullable=True)
+    imap_use_starttls: Mapped[bool | None] = mapped_column(
+        Boolean, default=False, nullable=True
+    )
     imap_username: Mapped[str | None] = mapped_column(String, nullable=True, default="")
     imap_password: Mapped[str | None] = mapped_column(String, nullable=True)
     search_folder: Mapped[str | None] = mapped_column(

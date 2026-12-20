@@ -105,6 +105,10 @@ def get_settings(db: Session, with_password: bool = False) -> SettingsSchema:
     db_data = {
         "id": db_settings.id,
         "imap_server": db_settings.imap_server or "",
+        "imap_port": db_settings.imap_port
+        if db_settings.imap_port is not None
+        else 993,
+        "imap_use_starttls": bool(db_settings.imap_use_starttls),
         "imap_username": db_settings.imap_username or "",
         "search_folder": db_settings.search_folder,
         "move_to_folder": db_settings.move_to_folder,
