@@ -1,7 +1,13 @@
+x-logging: &default-logging
+  driver: journald
+  options:
+    tag: "{{.Name}}"
+
 services:
   backend:
     image: ghcr.io/samuelkaminsky/letterfeed-backend:latest
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     volumes:
@@ -22,6 +28,7 @@ services:
   frontend:
     image: ghcr.io/samuelkaminsky/letterfeed-frontend:latest
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:
@@ -47,6 +54,7 @@ services:
   watchtower:
     image: nickfedor/watchtower:latest
     restart: unless-stopped
+    logging: *default-logging
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     command: --interval 300 --cleanup
