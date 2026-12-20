@@ -120,6 +120,10 @@ export function EntriesDialog({
     : "Original HTML"
 
   const handleSelectEntry = (entryId: string) => {
+    if (entryId !== selectedEntry?.id) {
+      extractRequestIdRef.current += 1
+      setIsExtracting(false)
+    }
     setSelectedEntryId(entryId)
     setIsConfirmingDelete(false)
   }

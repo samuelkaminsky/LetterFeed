@@ -271,4 +271,70 @@ describe("EntriesDialog", () => {
 
     expect(mockedToast.error).not.toHaveBeenCalled()
   })
+
+  it("cancels pending extraction state and preserves previewMode when switching entries within the same newsletter", async () => {
+    let resolveEntryA!: (value: api.PreviewExtractResponse) => void
+    mockedApi.previewExtractHtml
+      .mockResolvedValueOnce({
+        raw_sanitized: "<div>Entry B raw</div>",
+        extracted: "<article>Entry B extracted</article>",
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<api.PreviewExtractResponse>((resolve) => {
+            resolveEntryA = resolve
+          })
+      )
+
+    render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Issue #41: Rust 2027/i })).toBeInTheDocument()
+    })
+
+    // Cache Entry B's preview and switch it to Raw Sanitized mode
+    fireEvent.click(screen.getByRole("button", { name: /Issue #41: Rust 2027/i }))
+    fireEvent.click(screen.getByRole("button", { name: /Test Readability Extraction/i }))
+    await waitFor(() => {
+      expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Extracted (Readability)")
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Raw Sanitized" }))
+    expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Raw (Sanitized)")
+
+    // Switch to Entry A and start a slow extraction
+    fireEvent.click(screen.getByRole("button", { name: /Issue #42: AI Compilers/i }))
+    fireEvent.click(screen.getByRole("button", { name: /Test Readability Extraction/i }))
+    expect(screen.getByRole("button", { name: /Test Readability Extraction/i })).toBeDisabled()
+
+    // Switch back to Entry B while Entry A's request is still pending
+    fireEvent.click(screen.getByRole("button", { name: /Issue #41: Rust 2027/i }))
+    const toggleBtn = screen.getByRole("button", { name: /Show Extracted/i })
+    expect(toggleBtn).toBeEnabled()
+    expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Raw (Sanitized)")
+    expect(screen.getByTitle("Preview of Issue #41: Rust 2027")).toHaveAttribute(
+      "srcdoc",
+      "<div>Entry B raw</div>"
+    )
+
+    // Late resolution of Entry A must not flip Entry B out of Raw (Sanitized)
+    resolveEntryA({
+      raw_sanitized: "<div>Entry A stale raw</div>",
+      extracted: "<article>Entry A stale extracted</article>",
+    })
+
+    await waitFor(() => {
+      expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Raw (Sanitized)")
+      expect(screen.getByTitle("Preview of Issue #41: Rust 2027")).toHaveAttribute(
+        "srcdoc",
+        "<div>Entry B raw</div>"
+      )
+      expect(screen.getByRole("button", { name: /Show Extracted/i })).toBeEnabled()
+    })
+  })
 })
