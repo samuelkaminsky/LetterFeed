@@ -1,3 +1,4 @@
+import ipaddress
 import secrets
 import threading
 import time
@@ -78,6 +79,38 @@ def clear_auth_credentials_cache() -> None:
         _auth_credentials_cache.clear()
     with _failed_login_lock:
         _failed_login_attempts.clear()
+
+
+def get_client_ip(request: Request) -> str:
+    """Return the client IP, trusting proxy headers only from loopback or private hops."""
+    if not request.client or not request.client.host:
+        return "unknown"
+
+    host = request.client.host.strip()
+    if not host:
+        return "unknown"
+
+    try:
+        peer_ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+
+    if not (peer_ip.is_loopback or peer_ip.is_private):
+        return host
+
+    cf_connecting_ip = request.headers.get("cf-connecting-ip", "")
+    if cf_connecting_ip:
+        first_cf_ip = cf_connecting_ip.split(",", 1)[0].strip()
+        if first_cf_ip:
+            return first_cf_ip
+
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    if forwarded_for:
+        first_forwarded_ip = forwarded_for.split(",", 1)[0].strip()
+        if first_forwarded_ip:
+            return first_forwarded_ip
+
+    return host
 
 
 def check_login_rate_limit(client_ip: str) -> None:

@@ -79,3 +79,14 @@ def reschedule_email_job(interval_minutes: int) -> None:
         logger.info(f"Rescheduled email check job to every {interval_minutes} minutes.")
     except Exception as e:
         logger.error(f"Failed to reschedule email check job: {e}", exc_info=True)
+
+
+def get_next_run_time() -> datetime | None:
+    """Return the next scheduled run time for email processing, if running."""
+    if not scheduler.running:
+        return None
+    scheduled_job = scheduler.get_job("email_check_job")
+    if scheduled_job is None:
+        return None
+    next_run = scheduled_job.next_run_time
+    return next_run if isinstance(next_run, datetime) else None
