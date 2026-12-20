@@ -1367,7 +1367,7 @@ def test_sync_status_transitions_and_background_lock_behavior(db_session: Sessio
         assert err_status.last_status == "error"
         assert err_status.last_error == "db down"
 
-        # Thread start failure releases _processing_lock.
+        # Thread start failure records error and releases _processing_lock.
         with (
             patch(
                 "app.services.email_processor.threading.Thread",
@@ -1376,8 +1376,28 @@ def test_sync_status_transitions_and_background_lock_behavior(db_session: Sessio
             pytest.raises(RuntimeError, match="no threads"),
         ):
             start_background_email_processing()
+        thread_err = get_sync_status()
+        assert thread_err.is_running is False
+        assert thread_err.last_status == "error"
+        assert thread_err.last_error == "no threads"
         assert _processing_lock.acquire(blocking=False)
         _processing_lock.release()
+
+        # Immediately after start_background_email_processing returns (even before the thread runs),
+        # status is already running so immediate GET /imap/status polls never see stale state.
+        noop_thread = MagicMock()
+        with patch(
+            "app.services.email_processor.threading.Thread", return_value=noop_thread
+        ):
+            start_background_email_processing()
+        try:
+            immediate_status = get_sync_status()
+            assert immediate_status.is_running is True
+            assert immediate_status.last_status == "running"
+            assert immediate_status.last_error is None
+            noop_thread.start.assert_called_once_with()
+        finally:
+            _processing_lock.release()
 
         # Background run opens its own SessionLocal, completes, closes DB, and releases lock.
         done = threading.Event()

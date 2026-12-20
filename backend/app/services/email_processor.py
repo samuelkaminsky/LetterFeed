@@ -865,6 +865,7 @@ def start_background_email_processing() -> None:
         logger.warning("Email processing is already in progress. Skipping.")
         raise ProcessingInProgressError("Email processing is already in progress.")
 
+    record_sync_start()
     try:
         thread = threading.Thread(
             target=_run_background_email_processing,
@@ -872,6 +873,7 @@ def start_background_email_processing() -> None:
             daemon=True,
         )
         thread.start()
-    except Exception:
+    except Exception as exc:
+        record_sync_error(str(exc))
         _processing_lock.release()
         raise

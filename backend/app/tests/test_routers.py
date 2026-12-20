@@ -672,3 +672,43 @@ def test_tag_feed_formats_etag_gzip_and_auth(client: TestClient, db_session: Ses
         ).status_code
         == 404
     )
+
+
+def test_api_timestamps_serialize_with_utc_offset(
+    client: TestClient, db_session: Session
+):
+    """Entry.received_at and Newsletter.last_received_at serialize as UTC ISO-8601 strings."""
+    from datetime import timedelta
+
+    nl = client.post(
+        "/newsletters",
+        json={
+            "name": "UTC JSON NL",
+            "sender_emails": [f"utc_{uuid.uuid4()}@example.com"],
+        },
+    ).json()
+    assert nl["last_received_at"] is None
+
+    target_utc = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=2)
+    # Send naive UTC timestamp (matches how SQLite stores and returns Entry.received_at).
+    created_entry = client.post(
+        f"/newsletters/{nl['id']}/entries",
+        json={
+            "subject": "UTC Entry",
+            "body": "<p>Body</p>",
+            "message_id": f"<utc_{uuid.uuid4()}@test.com>",
+            "received_at": target_utc.replace(tzinfo=None).isoformat(),
+        },
+    ).json()
+    assert created_entry["received_at"].endswith(("+00:00", "Z"))
+    assert datetime.fromisoformat(created_entry["received_at"]) == target_utc
+
+    entries = client.get(f"/newsletters/{nl['id']}/entries").json()
+    assert len(entries) == 1
+    assert entries[0]["received_at"].endswith(("+00:00", "Z"))
+    assert datetime.fromisoformat(entries[0]["received_at"]) == target_utc
+
+    fetched_nl = client.get(f"/newsletters/{nl['id']}").json()
+    assert fetched_nl["last_received_at"] is not None
+    assert fetched_nl["last_received_at"].endswith(("+00:00", "Z"))
+    assert datetime.fromisoformat(fetched_nl["last_received_at"]) == target_utc
