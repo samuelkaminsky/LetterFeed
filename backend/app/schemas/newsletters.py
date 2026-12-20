@@ -1,5 +1,5 @@
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated
 
 from pydantic import (
@@ -10,6 +10,7 @@ from pydantic import (
     Field,
     TypeAdapter,
     ValidationError,
+    field_serializer,
     field_validator,
 )
 
@@ -167,6 +168,16 @@ class Newsletter(NewsletterBase):
     last_received_at: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_serializer("last_received_at", when_used="json")
+    def serialize_last_received_at(self, value: datetime | None) -> str | None:
+        """Serialize last_received_at as a UTC ISO-8601 string in JSON output."""
+        if value is None:
+            return None
+        utc_dt = (
+            value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        )
+        return utc_dt.isoformat()
 
 
 class PreviewExtractRequest(BaseModel):

@@ -16,11 +16,9 @@ from app.schemas.entries import EntryCreate
 logger = get_logger(__name__)
 
 
-def _retention_cutoff() -> datetime:
+def _retention_cutoff(retention_days: int) -> datetime:
     """Return the naive-UTC cutoff before which entries are excluded from feeds."""
-    return datetime.now(UTC).replace(tzinfo=None) - timedelta(
-        days=settings.feed_retention_days
-    )
+    return datetime.now(UTC).replace(tzinfo=None) - timedelta(days=retention_days)
 
 
 def get_all_entries(
@@ -35,7 +33,9 @@ def get_all_entries(
     )
 
     if settings.feed_retention_days is not None:
-        query = query.filter(Entry.received_at >= _retention_cutoff())
+        query = query.filter(
+            Entry.received_at >= _retention_cutoff(settings.feed_retention_days)
+        )
 
     query = query.offset(skip)
 
@@ -58,7 +58,41 @@ def get_entries_by_newsletter(
     )
 
     if settings.feed_retention_days is not None:
-        query = query.filter(Entry.received_at >= _retention_cutoff())
+        query = query.filter(
+            Entry.received_at >= _retention_cutoff(settings.feed_retention_days)
+        )
+
+    query = query.offset(skip)
+
+    if limit is not None:
+        query = query.limit(limit)
+
+    return query.all()
+
+
+def get_entries_by_newsletters(
+    db: Session,
+    newsletter_ids: list[str],
+    skip: int = 0,
+    limit: int | None = None,
+) -> list[Entry]:
+    """Retrieve entries across a set of newsletters, sorted newest first."""
+    if not newsletter_ids:
+        return []
+    logger.debug(
+        f"Querying entries for {len(newsletter_ids)} newsletters, skip={skip}, limit={limit}"
+    )
+    query = (
+        db.query(Entry)
+        .options(joinedload(Entry.newsletter))
+        .filter(Entry.newsletter_id.in_(newsletter_ids))
+        .order_by(Entry.received_at.desc())
+    )
+
+    if settings.feed_retention_days is not None:
+        query = query.filter(
+            Entry.received_at >= _retention_cutoff(settings.feed_retention_days)
+        )
 
     query = query.offset(skip)
 
@@ -95,6 +129,21 @@ def get_latest_entry_timestamp(
     if newsletter_id:
         query = query.filter(Entry.newsletter_id == newsletter_id)
     result = query.first()
+    return result[0] if result else None
+
+
+def get_latest_entry_timestamp_for_newsletters(
+    db: Session, newsletter_ids: list[str]
+) -> datetime | None:
+    """Retrieve the timestamp of the latest entry across a set of newsletters."""
+    if not newsletter_ids:
+        return None
+    result = (
+        db.query(Entry.received_at)
+        .filter(Entry.newsletter_id.in_(newsletter_ids))
+        .order_by(Entry.received_at.desc())
+        .first()
+    )
     return result[0] if result else None
 
 
@@ -249,7 +298,7 @@ def purge_old_entries(db: Session) -> int:
     if settings.feed_retention_days is None:
         return 0
 
-    cutoff = _retention_cutoff()
+    cutoff = _retention_cutoff(settings.feed_retention_days)
     logger.info(f"Purging database entries older than {cutoff}")
     try:
         deleted_count = (

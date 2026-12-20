@@ -147,7 +147,7 @@ def get_folders(server: str, username: str, password: str | None) -> list[str]:
                     if parsed_name:
                         folder_list.append(parsed_name)
                 except Exception as ex:
-                    logger.warning(f"Failed to parse folder line {folder}: {ex}")
+                    logger.warning(f"Failed to parse folder line {folder!r}: {ex}")
             logger.info(f"Found {len(folder_list)} folders")
             return folder_list
         logger.warning(f"Failed to list IMAP folders, status: {status}")

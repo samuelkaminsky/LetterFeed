@@ -372,3 +372,88 @@ def test_init_metadata_version_generates_when_absent(db_session: Session):
     assert get_metadata_version() == generated
     db_session.refresh(db_settings)
     assert db_settings.metadata_version == generated
+
+
+def test_lifespan_calls_init_metadata_version_from_db(db_session: Session):
+    """FastAPI lifespan initializes metadata_version from DB right after create_initial_settings."""
+    import secrets
+
+    from app.crud import entries as entries_crud
+    from app.crud.settings import create_initial_settings
+    from app.main import app
+    from app.models.settings import Settings as SettingsModel
+
+    create_initial_settings(db_session)
+    db_settings = db_session.query(SettingsModel).first()
+    assert db_settings is not None
+    persisted_version = db_settings.metadata_version
+    assert persisted_version is not None
+
+    entries_crud._metadata_version = secrets.token_hex(8)
+    assert entries_crud.get_metadata_version() != persisted_version
+
+    with patch("app.main.start_scheduler_with_interval"):
+        with TestClient(app):
+            assert entries_crud.get_metadata_version() == persisted_version
+
+
+def test_delete_cached_feed_and_rotate_clear_all_formats(
+    client: TestClient, db_session: Session
+):
+    """delete_cached_feed and rotate_newsletter_id clear Atom, RSS, and JSON caches."""
+    from app.crud.feed_cache import (
+        _feed_gzip_cache,
+        _feed_memory_cache,
+        delete_cached_feed,
+        feed_cache_keys,
+        set_cached_feed,
+    )
+    from app.crud.newsletters import rotate_newsletter_id
+
+    create_res = client.post(
+        "/newsletters",
+        json={
+            "name": "Multi Format NL",
+            "slug": "multi-format-nl",
+            "sender_emails": [f"mf_{uuid.uuid4()}@example.com"],
+        },
+    )
+    nl_id = create_res.json()["id"]
+    client.post(
+        f"/newsletters/{nl_id}/entries",
+        json={
+            "subject": "Entry",
+            "body": "<p>Body</p>",
+            "message_id": f"<mf_{uuid.uuid4()}@test.com>",
+        },
+    )
+
+    for fmt in ("atom", "rss", "json"):
+        url = f"/feeds/{nl_id}" if fmt == "atom" else f"/feeds/{nl_id}?format={fmt}"
+        resp = client.get(url, headers={"Accept-Encoding": "gzip"})
+        assert resp.status_code == 200
+
+    keys = feed_cache_keys(nl_id)
+    for key in keys:
+        assert key in _feed_memory_cache
+        assert key in _feed_gzip_cache
+        assert db_session.query(FeedCache).filter(FeedCache.feed_id == key).count() == 1
+
+    delete_cached_feed(db_session, nl_id)
+    for key in keys:
+        assert key not in _feed_memory_cache
+        assert key not in _feed_gzip_cache
+        assert db_session.query(FeedCache).filter(FeedCache.feed_id == key).count() == 0
+
+    # Repopulate all 3 formats (DB + memory + gzip) and verify rotate_newsletter_id clears all 3.
+    for key in keys:
+        set_cached_feed(db_session, key, '"etag"', f"<content-{key}/>")
+        _feed_gzip_cache[key] = ('"etag"', b"gzip")
+
+    rotated = rotate_newsletter_id(db_session, nl_id)
+    assert rotated is not None
+    assert rotated.id != nl_id
+    for key in keys:
+        assert key not in _feed_memory_cache
+        assert key not in _feed_gzip_cache
+        assert db_session.query(FeedCache).filter(FeedCache.feed_id == key).count() == 0

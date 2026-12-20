@@ -1,5 +1,6 @@
 import { getFeedUrl, type Newsletter } from "@/lib/api"
 import { toAbsoluteUrl } from "@/hooks/useOrigin"
+import { normalizeTags } from "@/lib/utils"
 
 const escapeXml = (value: string) =>
   value
@@ -9,19 +10,73 @@ const escapeXml = (value: string) =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;")
 
+const formatNewsletterOutline = (
+  newsletter: Newsletter,
+  origin: string,
+  isAuthEnabled: boolean,
+  indent: string
+): string => {
+  const name = escapeXml(newsletter.name)
+  const xmlUrl = escapeXml(toAbsoluteUrl(getFeedUrl(newsletter, isAuthEnabled), origin))
+  return `${indent}<outline type="rss" text="${name}" title="${name}" xmlUrl="${xmlUrl}" />`
+}
+
 /**
  * Build an OPML 2.0 subscription list with one outline per newsletter feed.
- * Feeds use the secure newsletter ID (never the slug), which is the only form
- * served when authentication is enabled.
+ * Uses auth-aware feed URLs (newsletter ID when auth is enabled, slug when disabled
+ * and set) and groups newsletters into alphabetically sorted tag folders when any
+ * newsletter has tags.
  */
-export function buildOpml(newsletters: Newsletter[], origin: string): string {
-  const outlines = newsletters
-    .map((newsletter) => {
-      const name = escapeXml(newsletter.name)
-      const xmlUrl = escapeXml(toAbsoluteUrl(getFeedUrl(newsletter), origin))
-      return `      <outline type="rss" text="${name}" title="${name}" xmlUrl="${xmlUrl}" />`
+export function buildOpml(
+  newsletters: Newsletter[],
+  origin: string,
+  isAuthEnabled: boolean = true
+): string {
+  const tagMap = new Map<string, { label: string; items: Newsletter[] }>()
+  const untagged: Newsletter[] = []
+
+  for (const newsletter of newsletters) {
+    const tags = normalizeTags(newsletter.tags)
+    if (tags.length === 0) {
+      untagged.push(newsletter)
+      continue
+    }
+    for (const tag of tags) {
+      const key = tag.toLowerCase()
+      const existing = tagMap.get(key)
+      if (existing) {
+        existing.items.push(newsletter)
+      } else {
+        tagMap.set(key, { label: tag, items: [newsletter] })
+      }
+    }
+  }
+
+  let bodyOutlines: string
+  if (tagMap.size === 0) {
+    bodyOutlines = newsletters
+      .map((newsletter) => formatNewsletterOutline(newsletter, origin, isAuthEnabled, "      "))
+      .join("\n")
+  } else {
+    const sortedGroups = Array.from(tagMap.values()).sort((a, b) =>
+      a.label.localeCompare(b.label)
+    )
+    const folderOutlines = sortedGroups.map(({ label, items }) => {
+      const escapedTag = escapeXml(label)
+      const childLines = items
+        .map((newsletter) => formatNewsletterOutline(newsletter, origin, isAuthEnabled, "        "))
+        .join("\n")
+      return [
+        `      <outline text="${escapedTag}" title="${escapedTag}">`,
+        childLines,
+        "      </outline>",
+      ].join("\n")
     })
-    .join("\n")
+    const untaggedOutlines = untagged.map((newsletter) =>
+      formatNewsletterOutline(newsletter, origin, isAuthEnabled, "      ")
+    )
+    bodyOutlines = [...folderOutlines, ...untaggedOutlines].join("\n")
+  }
 
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -32,7 +87,7 @@ export function buildOpml(newsletters: Newsletter[], origin: string): string {
     "  </head>",
     "  <body>",
     '    <outline text="LetterFeed" title="LetterFeed">',
-    outlines,
+    bodyOutlines,
     "    </outline>",
     "  </body>",
     "</opml>",
@@ -41,8 +96,12 @@ export function buildOpml(newsletters: Newsletter[], origin: string): string {
 }
 
 /** Trigger a browser download of the OPML subscription list. */
-export function downloadOpml(newsletters: Newsletter[], origin: string): void {
-  const blob = new Blob([buildOpml(newsletters, origin)], { type: "text/x-opml" })
+export function downloadOpml(
+  newsletters: Newsletter[],
+  origin: string,
+  isAuthEnabled: boolean = true
+): void {
+  const blob = new Blob([buildOpml(newsletters, origin, isAuthEnabled)], { type: "text/x-opml" })
   const url = URL.createObjectURL(blob)
   const link = document.createElement("a")
   link.href = url

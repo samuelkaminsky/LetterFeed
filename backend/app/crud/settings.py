@@ -185,6 +185,19 @@ def clear_master_feed_token_cache() -> None:
         _master_feed_token_cache.clear()
 
 
+def rotate_master_feed_token(db: Session) -> str | None:
+    """Rotate and persist the master feed token, invalidating related caches."""
+    db_settings = db.query(SettingsModel).first()
+    if not db_settings:
+        return None
+    new_token = secrets.token_hex(16)
+    db_settings.master_feed_token = new_token
+    db.commit()
+    clear_master_feed_token_cache()
+    bump_metadata_version(db)
+    return new_token
+
+
 def create_or_update_settings(db: Session, settings: SettingsCreate) -> SettingsSchema:
     """Create or update application settings."""
     logger.info("Creating or updating settings")

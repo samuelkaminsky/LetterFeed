@@ -1,34 +1,120 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
-import { processEmails } from "@/lib/api"
+import { getSyncStatus, processEmails, type SyncStatus } from "@/lib/api"
 import { isToastedError } from "@/lib/utils"
 import { useAuth } from "@/hooks/useAuth"
 import { LogOut, Mail, Plus, Settings, Loader2 } from "lucide-react"
 import Image from "next/image"
 import { toast } from "sonner"
 
+const POLL_INTERVAL_MS = 2000
+const MAX_POLL_ATTEMPTS = 15
+
 interface HeaderProps {
   onOpenAddNewsletter: () => void
   onOpenSettings: () => void
   onProcessSuccess?: () => void
+  onSyncStatusChange?: (status: SyncStatus) => void
+}
+
+async function safeGetSyncStatus(): Promise<SyncStatus | undefined> {
+  if (typeof getSyncStatus !== "function") {
+    return undefined
+  }
+  try {
+    const result = getSyncStatus()
+    if (!result || typeof result.then !== "function") {
+      return undefined
+    }
+    return await result
+  } catch {
+    return undefined
+  }
 }
 
 export function Header({
   onOpenAddNewsletter,
   onOpenSettings,
   onProcessSuccess,
+  onSyncStatusChange,
 }: HeaderProps) {
   const { logout, isAuthEnabled } = useAuth()
   const [isProcessing, setIsProcessing] = useState(false)
+  const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const isMountedRef = useRef(true)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      if (pollTimeoutRef.current !== null) {
+        clearTimeout(pollTimeoutRef.current)
+        pollTimeoutRef.current = null
+      }
+    }
+  }, [])
+
+  const finishProcessing = (status?: SyncStatus) => {
+    if (!isMountedRef.current) return
+    if (status) {
+      onSyncStatusChange?.(status)
+    }
+    if (status?.last_status === "error") {
+      toast.error(status.last_error || "Email processing failed.")
+    } else {
+      toast.success("Email processing finished successfully!")
+    }
+    onProcessSuccess?.()
+    setIsProcessing(false)
+  }
+
+  const pollUntilDone = (attemptsRemaining: number) => {
+    pollTimeoutRef.current = setTimeout(async () => {
+      pollTimeoutRef.current = null
+      if (!isMountedRef.current) return
+
+      const status = await safeGetSyncStatus()
+      if (!isMountedRef.current) return
+
+      if (status) {
+        onSyncStatusChange?.(status)
+        if (!status.is_running) {
+          finishProcessing(status)
+          return
+        }
+      }
+
+      if (attemptsRemaining <= 1) {
+        toast.success("Email sync is still running in the background.")
+        onProcessSuccess?.()
+        setIsProcessing(false)
+        return
+      }
+
+      pollUntilDone(attemptsRemaining - 1)
+    }, POLL_INTERVAL_MS)
+  }
 
   const handleProcessEmails = async () => {
+    if (pollTimeoutRef.current !== null) {
+      clearTimeout(pollTimeoutRef.current)
+      pollTimeoutRef.current = null
+    }
     setIsProcessing(true)
     try {
       await processEmails()
-      toast.success("Email processing finished successfully!")
-      onProcessSuccess?.()
+      const initialStatus = await safeGetSyncStatus()
+      if (!isMountedRef.current) return
+
+      if (initialStatus?.is_running) {
+        onSyncStatusChange?.(initialStatus)
+        pollUntilDone(MAX_POLL_ATTEMPTS)
+        return
+      }
+
+      finishProcessing(initialStatus)
     } catch (error) {
       console.error(error)
       if (!isToastedError(error)) {
@@ -38,8 +124,9 @@ export function Header({
             : "An unexpected error occurred."
         toast.error(message)
       }
-    } finally {
-      setIsProcessing(false)
+      if (isMountedRef.current) {
+        setIsProcessing(false)
+      }
     }
   }
 

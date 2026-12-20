@@ -32,6 +32,45 @@ describe("buildOpml", () => {
     expect(opml).toContain('text="Tom &amp; Jerry&apos;s &quot;&lt;News&gt;&quot;"')
     expect(new DOMParser().parseFromString(opml, "application/xml").querySelector("parsererror")).toBeNull()
   })
+
+  it("uses slug URLs when auth is disabled and falls back to ID when slug is null", () => {
+    const opml = buildOpml(
+      [newsletter({}), newsletter({ id: "xyz789", name: "Weekly", slug: null })],
+      "https://letterfeed.example.com",
+      false
+    )
+
+    expect(opml).toContain('xmlUrl="https://letterfeed.example.com/api/feeds/daily-news"')
+    expect(opml).toContain('xmlUrl="https://letterfeed.example.com/api/feeds/xyz789"')
+  })
+
+  it("groups tagged newsletters into sorted tag folders and leaves untagged at root", () => {
+    const opml = buildOpml(
+      [
+        newsletter({ id: "1", name: "AI & ML", slug: null, tags: ["tech", "ai"] }),
+        newsletter({ id: "2", name: "Macro", slug: null, tags: ["finance"] }),
+        newsletter({ id: "3", name: "General", slug: null, tags: [] }),
+      ],
+      "https://x.test"
+    )
+
+    const doc = new DOMParser().parseFromString(opml, "application/xml")
+    expect(doc.querySelector("parsererror")).toBeNull()
+
+    const root = doc.querySelector('outline[text="LetterFeed"]')
+    expect(root).not.toBeNull()
+
+    const directChildren = Array.from(root!.children)
+    expect(directChildren.map((el) => el.getAttribute("text"))).toEqual([
+      "ai",
+      "finance",
+      "tech",
+      "General",
+    ])
+    expect(directChildren[0].querySelectorAll('outline[type="rss"]')).toHaveLength(1)
+    expect(directChildren[0].children[0].getAttribute("text")).toBe("AI & ML")
+    expect(directChildren[2].children[0].getAttribute("text")).toBe("AI & ML")
+  })
 })
 
 describe("downloadOpml", () => {

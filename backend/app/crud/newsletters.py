@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.logging import get_logger
 from app.crud.entries import bump_metadata_version, clear_latest_timestamp_cache
-from app.crud.feed_cache import delete_cached_feed
+from app.crud.feed_cache import delete_cached_feed, feed_cache_keys
 from app.models.entries import Entry
 from app.models.feed_cache import FeedCache
 from app.models.newsletters import Newsletter, Sender
@@ -325,9 +325,9 @@ def rotate_newsletter_id(db: Session, newsletter_id: str) -> Newsletter | None:
         db.query(Entry).filter(Entry.newsletter_id == old_id).update(
             {Entry.newsletter_id: new_id}, synchronize_session=False
         )
-        db.query(FeedCache).filter(FeedCache.feed_id == old_id).delete(
-            synchronize_session=False
-        )
+        db.query(FeedCache).filter(
+            FeedCache.feed_id.in_(feed_cache_keys(old_id))
+        ).delete(synchronize_session=False)
         db.query(Newsletter).filter(Newsletter.id == old_id).delete(
             synchronize_session=False
         )

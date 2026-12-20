@@ -11,6 +11,7 @@ from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine
 from app.core.logging import get_logger, setup_logging
 from app.core.scheduler import scheduler, start_scheduler_with_interval
+from app.crud.entries import init_metadata_version_from_db
 from app.crud.settings import create_initial_settings
 from app.routers import auth, feeds, health, imap, newsletters
 
@@ -49,6 +50,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     with SessionLocal() as db:
         create_initial_settings(db)
+        init_metadata_version_from_db(db)
 
     start_scheduler_with_interval()
     yield
@@ -59,11 +61,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 # Disable docs in production
-fastapi_kwargs = {}
-if settings.production:
-    fastapi_kwargs.update({"docs_url": None, "redoc_url": None, "openapi_url": None})
-
-app = FastAPI(lifespan=lifespan, **fastapi_kwargs)
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url=None if settings.production else "/docs",
+    redoc_url=None if settings.production else "/redoc",
+    openapi_url=None if settings.production else "/openapi.json",
+)
 
 # CORS Middleware
 app.add_middleware(

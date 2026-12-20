@@ -1,7 +1,7 @@
 import json
 from datetime import UTC, datetime
 from typing import Literal
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from fastapi import Request
 from feedgen.feed import FeedGenerator
@@ -9,8 +9,12 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import is_auth_enabled
 from app.core.config import settings
-from app.crud.entries import get_all_entries, get_entries_by_newsletter
-from app.crud.newsletters import get_newsletter_by_identifier
+from app.crud.entries import (
+    get_all_entries,
+    get_entries_by_newsletter,
+    get_entries_by_newsletters,
+)
+from app.crud.newsletters import get_newsletter_by_identifier, get_newsletters_by_tag
 from app.models.entries import Entry
 
 FeedFormat = Literal["atom", "rss", "json"]
@@ -271,6 +275,42 @@ def generate_master_feed(
         title="LetterFeed: All Newsletters",
         feed_url=feed_url,
         description="A master feed of all your newsletters.",
+        base_url=url,
+        entries=entries,
+        is_master_feed=True,
+    )
+
+
+def generate_tag_feed(
+    db: Session,
+    tag: str,
+    base_url: str | None = None,
+    request: Request | None = None,
+    limit: int | None = None,
+    feed_format: FeedFormat = "atom",
+) -> bytes | None:
+    """Generate a combined feed for all newsletters matching the given tag."""
+    normalized_tag = tag.strip().lower()
+    if not normalized_tag:
+        return None
+    newsletters = get_newsletters_by_tag(db, normalized_tag)
+    if not newsletters:
+        return None
+
+    newsletter_ids = [nl.id for nl in newsletters]
+    effective_limit = settings.master_feed_limit if limit is None else limit
+    entries = get_entries_by_newsletters(db, newsletter_ids, limit=effective_limit)
+
+    url = _get_base_url(request, base_url)
+    encoded_tag = quote(normalized_tag, safe="")
+    feed_url = _with_format_query(f"{url}/api/feeds/tag/{encoded_tag}", feed_format)
+
+    return _render_feed(
+        feed_format=feed_format,
+        feed_id=f"urn:letterfeed:tag:{normalized_tag}",
+        title=f"LetterFeed: #{normalized_tag}",
+        feed_url=feed_url,
+        description=f"A combined feed of newsletters tagged #{normalized_tag}.",
         base_url=url,
         entries=entries,
         is_master_feed=True,
