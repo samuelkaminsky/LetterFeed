@@ -24,6 +24,7 @@ from app.models.entries import Entry
 from app.models.newsletters import Newsletter, Sender
 from app.models.settings import Settings
 from app.models.feed_cache import FeedCache
+from app.models.sync_runs import SyncRun
 
 target_metadata = Base.metadata
 

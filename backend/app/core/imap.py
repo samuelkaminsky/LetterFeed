@@ -2,6 +2,7 @@
 
 import imaplib
 import re
+import ssl
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
@@ -17,6 +18,84 @@ def _get_app_version() -> str:
         return version("letterfeed-backend")
     except PackageNotFoundError:
         return "0.4.0"
+
+
+def _validate_port(port: int) -> int:
+    """Validate that an IMAP port is in the TCP port range."""
+    if not (1 <= port <= 65535):
+        raise ValueError(f"IMAP port must be between 1 and 65535, got {port}")
+    return port
+
+
+def parse_imap_host_port(server: str, default_port: int = 993) -> tuple[str, int]:
+    """Parse an IMAP server string into a host and validated port tuple.
+
+    Supports plain hostnames, ``host:port``, and bracketed IPv6 literals such
+    as ``[::1]:1143`` or ``[::1]``.
+    """
+    cleaned = server.strip()
+    if not cleaned:
+        raise ValueError("IMAP server must not be empty")
+
+    if cleaned.startswith("["):
+        close_idx = cleaned.find("]")
+        if close_idx == -1:
+            raise ValueError(f"Invalid IPv6 IMAP server address: {server!r}")
+        host = cleaned[1:close_idx]
+        if not host:
+            raise ValueError(f"Invalid IPv6 IMAP server address: {server!r}")
+        rest = cleaned[close_idx + 1 :]
+        if not rest:
+            return host, _validate_port(default_port)
+        if not rest.startswith(":"):
+            raise ValueError(f"Invalid IMAP server address: {server!r}")
+        port_part = rest[1:]
+        if not port_part.isascii() or not port_part.isdigit():
+            raise ValueError(f"Invalid IMAP port in server address: {server!r}")
+        return host, _validate_port(int(port_part))
+
+    if cleaned.count(":") == 1:
+        host, port_part = cleaned.split(":", 1)
+        if not host:
+            raise ValueError(f"Invalid IMAP server address: {server!r}")
+        if not port_part.isascii() or not port_part.isdigit():
+            raise ValueError(f"Invalid IMAP port in server address: {server!r}")
+        return host, _validate_port(int(port_part))
+
+    return cleaned, _validate_port(default_port)
+
+
+def _safe_close_imap(mail: imaplib.IMAP4) -> None:
+    """Close an IMAP connection cleanly without masking prior exceptions."""
+    try:
+        mail.logout()
+    except Exception:
+        try:
+            mail.shutdown()
+        except Exception:
+            pass
+
+
+def open_imap_connection(
+    server: str,
+    port: int = 993,
+    use_starttls: bool = False,
+    timeout: int = 15,
+) -> imaplib.IMAP4:
+    """Open an IMAP4 connection using implicit SSL or STARTTLS."""
+    host, resolved_port = parse_imap_host_port(server, default_port=port)
+    if use_starttls:
+        mail = imaplib.IMAP4(host, port=resolved_port, timeout=timeout)
+        try:
+            mail.starttls(ssl_context=ssl.create_default_context())
+        except Exception:
+            try:
+                mail.shutdown()
+            except Exception:
+                pass
+            raise
+        return mail
+    return imaplib.IMAP4_SSL(host, port=resolved_port, timeout=timeout)
 
 
 def parse_folder_name(folder_str: str) -> str | None:
@@ -54,13 +133,14 @@ def _normalize_capabilities(capabilities: Iterable[str | bytes]) -> set[str]:
     }
 
 
-def _advertises_id(mail: imaplib.IMAP4_SSL) -> bool:
-    """Check for RFC 2971 ID support, re-querying after login if needed.
+def advertises_capability(mail: imaplib.IMAP4, capability: str) -> bool:
+    """Check for an IMAP capability, re-querying after login if needed.
 
     imaplib caches the capabilities sent before authentication; some servers
-    only advertise ID once logged in.
+    only advertise extensions such as ID or MOVE once logged in.
     """
-    if "ID" in _normalize_capabilities(getattr(mail, "capabilities", ())):
+    target = capability.upper()
+    if target in _normalize_capabilities(getattr(mail, "capabilities", ())):
         return True
     try:
         typ, data = mail.capability()
@@ -69,12 +149,19 @@ def _advertises_id(mail: imaplib.IMAP4_SSL) -> bool:
         return False
     if typ != "OK" or not data or not data[0]:
         return False
-    return "ID" in _normalize_capabilities(data[0].split())
+    first = data[0]
+    tokens = first.split() if isinstance(first, (bytes, str)) else ()
+    return target in _normalize_capabilities(tokens)
 
 
-def send_client_id(mail: imaplib.IMAP4_SSL) -> None:
+def advertises_move(mail: imaplib.IMAP4) -> bool:
+    """Check whether the IMAP server advertises RFC 6851 MOVE support."""
+    return advertises_capability(mail, "MOVE")
+
+
+def send_client_id(mail: imaplib.IMAP4) -> None:
     """Send IMAP client identity for providers that require RFC 2971 ID."""
-    if not _advertises_id(mail):
+    if not advertises_capability(mail, "ID"):
         logger.debug("IMAP server does not advertise RFC 2971 ID, skipping")
         return
 
@@ -90,23 +177,28 @@ def send_client_id(mail: imaplib.IMAP4_SSL) -> None:
 
 
 @contextmanager
-def _imap_connection(server: str, timeout: int = 15) -> Iterator[imaplib.IMAP4_SSL]:
-    """Open an IMAP4_SSL connection and ensure logout/socket cleanup on exit."""
-    mail = imaplib.IMAP4_SSL(server, timeout=timeout)
+def _imap_connection(
+    server: str,
+    timeout: int = 15,
+    port: int = 993,
+    use_starttls: bool = False,
+) -> Iterator[imaplib.IMAP4]:
+    """Open an IMAP4 connection and ensure logout/socket cleanup on exit."""
+    mail = open_imap_connection(
+        server, port=port, use_starttls=use_starttls, timeout=timeout
+    )
     try:
         yield mail
     finally:
-        try:
-            mail.logout()
-        except Exception:
-            try:
-                mail.shutdown()
-            except Exception:
-                pass
+        _safe_close_imap(mail)
 
 
 def _test_imap_connection(
-    server: str, username: str, password: str | None
+    server: str,
+    username: str,
+    password: str | None,
+    port: int = 993,
+    use_starttls: bool = False,
 ) -> tuple[bool, str]:
     """Test the IMAP connection with the given credentials."""
     if not server or not username or not password:
@@ -114,7 +206,9 @@ def _test_imap_connection(
 
     logger.info(f"Testing IMAP connection to {server} for user {username}")
     try:
-        with _imap_connection(server, timeout=15) as mail:
+        with _imap_connection(
+            server, timeout=15, port=port, use_starttls=use_starttls
+        ) as mail:
             mail.login(username, password)
             send_client_id(mail)
         logger.info("IMAP connection successful")
@@ -124,7 +218,13 @@ def _test_imap_connection(
         return False, str(e)
 
 
-def get_folders(server: str, username: str, password: str | None) -> list[str]:
+def get_folders(
+    server: str,
+    username: str,
+    password: str | None,
+    port: int = 993,
+    use_starttls: bool = False,
+) -> list[str]:
     """Fetch a list of IMAP folders from the mail server."""
     if not server or not username or not password:
         logger.debug("IMAP credentials incomplete; skipping folder fetch.")
@@ -132,7 +232,9 @@ def get_folders(server: str, username: str, password: str | None) -> list[str]:
 
     logger.info(f"Fetching IMAP folders from {server} for user {username}")
     try:
-        with _imap_connection(server, timeout=15) as mail:
+        with _imap_connection(
+            server, timeout=15, port=port, use_starttls=use_starttls
+        ) as mail:
             mail.login(username, password)
             send_client_id(mail)
             status, folders = mail.list()

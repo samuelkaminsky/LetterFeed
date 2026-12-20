@@ -7,6 +7,8 @@ class SettingsBase(BaseModel):
     """Base schema for application settings."""
 
     imap_server: str
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    imap_use_starttls: bool = False
     imap_username: str
     search_folder: str = "INBOX"
     move_to_folder: str | None = None
