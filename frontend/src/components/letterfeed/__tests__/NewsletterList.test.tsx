@@ -181,6 +181,36 @@ describe("NewsletterList", () => {
     })
   })
 
+  it("switches copied tag feed URL format between Atom, RSS, and JSON", async () => {
+    render(
+      <NewsletterList
+        newsletters={mockNewsletters}
+        onEditNewsletter={() => {}}
+        masterFeedToken="master-xyz"
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: "tech" }))
+    const formatSelect = screen.getByLabelText("Tag feed format")
+    expect(formatSelect).toHaveValue("atom")
+
+    fireEvent.change(formatSelect, { target: { value: "rss" } })
+    fireEvent.click(screen.getByRole("button", { name: /Copy Tag Feed URL/i }))
+    await waitFor(() => {
+      expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining("/api/feeds/tag/tech?token=master-xyz&format=rss")
+      )
+    })
+
+    fireEvent.change(formatSelect, { target: { value: "json" } })
+    fireEvent.click(screen.getByRole("button", { name: /Copy Tag Feed URL/i }))
+    await waitFor(() => {
+      expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining("/api/feeds/tag/tech?token=master-xyz&format=json")
+      )
+    })
+  })
+
   it("sorts by name, most recent, and most entries", () => {
     render(
       <NewsletterList

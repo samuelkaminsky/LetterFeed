@@ -78,7 +78,7 @@ describe("MasterFeedCard", () => {
     expect(screen.queryByRole("button", { name: /export opml/i })).not.toBeInTheDocument()
   })
 
-  it("exports the newsletters as OPML with isAuthEnabled forwarded", () => {
+  it("exports the newsletters as OPML with isAuthEnabled and selected format forwarded", () => {
     const newsletters: Newsletter[] = [
       {
         id: "abc123",
@@ -93,11 +93,16 @@ describe("MasterFeedCard", () => {
     const { rerender } = render(<MasterFeedCard newsletters={newsletters} />)
 
     fireEvent.click(screen.getByRole("button", { name: /export opml/i }))
-    expect(downloadOpml).toHaveBeenCalledWith(newsletters, expect.any(String), true)
+    expect(downloadOpml).toHaveBeenCalledWith(newsletters, expect.any(String), true, "atom")
+
+    fireEvent.click(screen.getByRole("button", { name: "RSS" }))
+    fireEvent.click(screen.getByRole("button", { name: /export opml/i }))
+    expect(downloadOpml).toHaveBeenLastCalledWith(newsletters, expect.any(String), true, "rss")
 
     rerender(<MasterFeedCard newsletters={newsletters} isAuthEnabled={false} />)
+    fireEvent.click(screen.getByRole("button", { name: "JSON" }))
     fireEvent.click(screen.getByRole("button", { name: /export opml/i }))
-    expect(downloadOpml).toHaveBeenLastCalledWith(newsletters, expect.any(String), false)
+    expect(downloadOpml).toHaveBeenLastCalledWith(newsletters, expect.any(String), false, "json")
   })
 
   it("requires inline confirmation to rotate the master feed token", async () => {

@@ -38,6 +38,8 @@ describe("Header", () => {
   beforeEach(() => {
     jest.clearAllMocks()
     consoleError.mockClear()
+    window.localStorage.clear()
+    document.documentElement.classList.remove("light", "dark")
     mockedUseAuth.mockReturnValue({
       logout,
       isAuthEnabled: true,
@@ -60,6 +62,43 @@ describe("Header", () => {
     expect(screen.getByText("Settings")).toBeInTheDocument()
     expect(screen.getByText("Process Now")).toBeInTheDocument()
     expect(screen.getByText("Logout")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /Theme: System/i })).toBeInTheDocument()
+  })
+
+  it("renders Discover button when onOpenDiscover is provided and calls it on click", () => {
+    const onOpenDiscover = jest.fn()
+    render(
+      <Header
+        onOpenAddNewsletter={onOpenAddNewsletter}
+        onOpenDiscover={onOpenDiscover}
+        onOpenSettings={onOpenSettings}
+      />
+    )
+    fireEvent.click(screen.getByRole("button", { name: /Discover/i }))
+    expect(onOpenDiscover).toHaveBeenCalledTimes(1)
+  })
+
+  it("cycles theme preference system -> light -> dark -> system and updates root classes", () => {
+    render(
+      <Header
+        onOpenAddNewsletter={onOpenAddNewsletter}
+        onOpenSettings={onOpenSettings}
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: /Theme: System/i }))
+    expect(document.documentElement.classList.contains("light")).toBe(true)
+    expect(window.localStorage.getItem("letterfeed-theme")).toBe("light")
+
+    fireEvent.click(screen.getByRole("button", { name: /Theme: Light/i }))
+    expect(document.documentElement.classList.contains("dark")).toBe(true)
+    expect(document.documentElement.classList.contains("light")).toBe(false)
+    expect(window.localStorage.getItem("letterfeed-theme")).toBe("dark")
+
+    fireEvent.click(screen.getByRole("button", { name: /Theme: Dark/i }))
+    expect(document.documentElement.classList.contains("dark")).toBe(false)
+    expect(document.documentElement.classList.contains("light")).toBe(false)
+    expect(window.localStorage.getItem("letterfeed-theme")).toBeNull()
   })
 
   it("does not render the logout button if auth is disabled", () => {

@@ -13,6 +13,7 @@ import { Label } from "@/components/ui/label"
 import { Plus, RefreshCw } from "lucide-react"
 import {
   Newsletter,
+  type NewsletterCreate,
   backfillNewsletter,
   createNewsletter,
   updateNewsletter,
@@ -30,16 +31,29 @@ import {
 import { isToastedError, isValidEmail, normalizeTags } from "@/lib/utils"
 import { toast } from "sonner"
 
+type MarkAsReadOption = "default" | "true" | "false"
+
 interface NewsletterDialogProps {
   newsletter?: Newsletter | null
+  initialValues?: Partial<NewsletterCreate> | null
   isOpen: boolean
   folderOptions: string[]
   isAuthEnabled?: boolean
   onOpenChange: (isOpen: boolean) => void
   onSuccess: () => void
+  onBackfillSuccess?: () => void
 }
 
-const getInitialState = (newsletter: Newsletter | null | undefined) => {
+const toMarkAsReadOption = (value?: boolean | null): MarkAsReadOption => {
+  if (value === true) return "true"
+  if (value === false) return "false"
+  return "default"
+}
+
+const getInitialState = (
+  newsletter: Newsletter | null | undefined,
+  initialValues?: Partial<NewsletterCreate> | null
+) => {
   if (newsletter) {
     return {
       name: newsletter.name,
@@ -48,6 +62,8 @@ const getInitialState = (newsletter: Newsletter | null | undefined) => {
       emails: newsletter.senders.length > 0 ? newsletter.senders.map((s) => s.email) : [""],
       search_folder: newsletter.search_folder || "",
       move_to_folder: newsletter.move_to_folder || "",
+      mark_as_read: toMarkAsReadOption(newsletter.mark_as_read),
+      keep_in_folder: Boolean(newsletter.keep_in_folder),
       extract_content: newsletter.extract_content,
       tags: newsletter.tags ? newsletter.tags.join(", ") : "",
       subject_filter: newsletter.subject_filter || "",
@@ -55,29 +71,36 @@ const getInitialState = (newsletter: Newsletter | null | undefined) => {
     }
   }
   return {
-    name: "",
-    slug: "",
-    is_active: true,
-    emails: [""],
-    search_folder: "",
-    move_to_folder: "",
-    extract_content: false,
-    tags: "",
-    subject_filter: "",
-    list_id_filter: "",
+    name: initialValues?.name ?? "",
+    slug: initialValues?.slug ?? "",
+    is_active: initialValues?.is_active ?? true,
+    emails:
+      initialValues?.sender_emails && initialValues.sender_emails.length > 0
+        ? [...initialValues.sender_emails]
+        : [""],
+    search_folder: initialValues?.search_folder ?? "",
+    move_to_folder: initialValues?.move_to_folder ?? "",
+    mark_as_read: toMarkAsReadOption(initialValues?.mark_as_read),
+    keep_in_folder: Boolean(initialValues?.keep_in_folder),
+    extract_content: Boolean(initialValues?.extract_content),
+    tags: initialValues?.tags ? initialValues.tags.join(", ") : "",
+    subject_filter: initialValues?.subject_filter ?? "",
+    list_id_filter: initialValues?.list_id_filter ?? "",
   }
 }
 
 export function NewsletterDialog({
   newsletter,
+  initialValues,
   isOpen,
   folderOptions,
   isAuthEnabled = true,
   onOpenChange,
   onSuccess,
+  onBackfillSuccess,
 }: NewsletterDialogProps) {
   const isEditMode = !!newsletter
-  const [formData, setFormData] = useState(getInitialState(newsletter))
+  const [formData, setFormData] = useState(() => getInitialState(newsletter, initialValues))
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
   const [isConfirmingRotate, setIsConfirmingRotate] = useState(false)
@@ -89,14 +112,18 @@ export function NewsletterDialog({
 
   const isBusy = isSubmitting || isRotating || isBackfilling
 
-  // Reset the form whenever the dialog opens or the edited newsletter changes.
+  // Reset the form whenever the dialog opens or the edited newsletter / prefill changes.
   // Done during render (React's "adjusting state on prop change" pattern)
   // rather than in an effect, which would render a stale frame first.
-  const [prevProps, setPrevProps] = useState({ isOpen, newsletter })
-  if (prevProps.isOpen !== isOpen || prevProps.newsletter !== newsletter) {
-    setPrevProps({ isOpen, newsletter })
+  const [prevProps, setPrevProps] = useState({ isOpen, newsletter, initialValues })
+  if (
+    prevProps.isOpen !== isOpen ||
+    prevProps.newsletter !== newsletter ||
+    prevProps.initialValues !== initialValues
+  ) {
+    setPrevProps({ isOpen, newsletter, initialValues })
     if (isOpen) {
-      setFormData(getInitialState(newsletter))
+      setFormData(getInitialState(newsletter, initialValues))
       setIsConfirmingDelete(false)
       setIsConfirmingRotate(false)
       setIsSubmitting(false)
@@ -170,13 +197,22 @@ export function NewsletterDialog({
       }
     }
 
+    const markAsReadValue =
+      formData.mark_as_read === "true"
+        ? true
+        : formData.mark_as_read === "false"
+          ? false
+          : null
+
     const payload = {
       name: formData.name.trim(),
       slug: formData.slug.trim() || null,
       is_active: formData.is_active,
       sender_emails: uniqueEmails,
       search_folder: formData.search_folder || null,
-      move_to_folder: formData.move_to_folder || null,
+      move_to_folder: formData.keep_in_folder ? null : formData.move_to_folder || null,
+      mark_as_read: markAsReadValue,
+      keep_in_folder: formData.keep_in_folder,
       extract_content: formData.extract_content,
       tags: normalizeTags(formData.tags.split(",")),
       subject_filter: formData.subject_filter.trim() || null,
@@ -235,7 +271,11 @@ export function NewsletterDialog({
       toast.success(
         `Backfill complete: checked ${result.checked}, ingested ${result.ingested}, skipped ${result.skipped_existing} existing.`
       )
-      onSuccess()
+      if (onBackfillSuccess) {
+        onBackfillSuccess()
+      } else {
+        onSuccess()
+      }
     } catch (error) {
       console.error("Failed to backfill newsletter emails:", error)
       if (!isToastedError(error)) {
@@ -351,7 +391,7 @@ export function NewsletterDialog({
               onValueChange={(value) =>
                 setFormData((prev) => ({ ...prev, move_to_folder: value === "None" ? "" : value }))
               }
-              disabled={isBusy}
+              disabled={isBusy || formData.keep_in_folder}
             >
               <SelectTrigger id="move_to_folder">
                 <SelectValue placeholder="Select folder or leave empty" />
@@ -363,6 +403,42 @@ export function NewsletterDialog({
                     {folder}
                   </SelectItem>
                 ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="flex items-center space-x-2">
+            <Checkbox
+              id="keep-in-folder"
+              checked={formData.keep_in_folder}
+              onCheckedChange={(checked) =>
+                setFormData((prev) => ({ ...prev, keep_in_folder: !!checked }))
+              }
+              disabled={isBusy}
+            />
+            <Label htmlFor="keep-in-folder">
+              Keep in search folder (do not archive/move)
+            </Label>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="mark_as_read">Mark as Read</Label>
+            <Select
+              value={formData.mark_as_read}
+              onValueChange={(value) => {
+                if (value === "default" || value === "true" || value === "false") {
+                  setFormData((prev) => ({ ...prev, mark_as_read: value }))
+                }
+              }}
+              disabled={isBusy}
+            >
+              <SelectTrigger id="mark_as_read">
+                <SelectValue placeholder="Default (use global setting)" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="default">Default (use global setting)</SelectItem>
+                <SelectItem value="true">Always mark as read</SelectItem>
+                <SelectItem value="false">Leave unread</SelectItem>
               </SelectContent>
             </Select>
           </div>

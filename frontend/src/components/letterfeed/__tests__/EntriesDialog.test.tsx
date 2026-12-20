@@ -10,6 +10,7 @@ jest.mock("@/lib/api", () => ({
   getNewsletterEntries: jest.fn(),
   deleteNewsletterEntry: jest.fn(),
   previewExtractHtml: jest.fn(),
+  reextractNewsletterEntries: jest.fn(),
 }))
 
 jest.mock("sonner", () => ({
@@ -335,6 +336,125 @@ describe("EntriesDialog", () => {
         "<div>Entry B raw</div>"
       )
       expect(screen.getByRole("button", { name: /Show Extracted/i })).toBeEnabled()
+    })
+  })
+
+  it("shows Open original link only for http/https canonical URLs", async () => {
+    mockedApi.getNewsletterEntries.mockResolvedValueOnce([
+      { ...mockEntries[0], url: "https://tech.example.com/issues/42" },
+      { ...mockEntries[1], url: "javascript:alert(1)" },
+    ])
+
+    render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole("link", { name: /Open original/i })).toHaveAttribute(
+        "href",
+        "https://tech.example.com/issues/42"
+      )
+    })
+    const link = screen.getByRole("link", { name: /Open original/i })
+    expect(link).toHaveAttribute("target", "_blank")
+    expect(link).toHaveAttribute("rel", "noopener noreferrer")
+
+    fireEvent.click(screen.getByRole("button", { name: /Issue #41: Rust 2027/i }))
+    expect(screen.queryByRole("link", { name: /Open original/i })).not.toBeInTheDocument()
+  })
+
+  it("requires confirmation before re-extracting all entries, reloads entries, and notifies parent", async () => {
+    const onEntryDeleted = jest.fn()
+    mockedApi.reextractNewsletterEntries.mockResolvedValueOnce({
+      processed: 2,
+      updated: 2,
+      failed: 0,
+    })
+    mockedApi.getNewsletterEntries
+      .mockResolvedValueOnce(mockEntries)
+      .mockResolvedValueOnce([
+        { ...mockEntries[0], body: "<article>Re-extracted issue 42</article>" },
+        { ...mockEntries[1], body: "<article>Re-extracted issue 41</article>" },
+      ])
+
+    render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+        onEntryDeleted={onEntryDeleted}
+      />
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Apply Extraction to All Entries/i })
+      ).toBeInTheDocument()
+    })
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Apply Extraction to All Entries/i })
+    )
+    expect(mockedApi.reextractNewsletterEntries).not.toHaveBeenCalled()
+    expect(screen.getByText("Re-extract all entries?")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /^Cancel$/i })).toHaveFocus()
+
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }))
+    expect(mockedApi.reextractNewsletterEntries).not.toHaveBeenCalled()
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Apply Extraction to All Entries/i })
+    )
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Re-extract/i }))
+
+    await waitFor(() => {
+      expect(mockedApi.reextractNewsletterEntries).toHaveBeenCalledWith("nl-1")
+      expect(mockedToast.success).toHaveBeenCalledWith(
+        "Re-extracted 2 of 2 entries."
+      )
+      expect(onEntryDeleted).toHaveBeenCalledTimes(1)
+      expect(mockedApi.getNewsletterEntries).toHaveBeenCalledTimes(2)
+      expect(screen.getByTitle("Preview of Issue #42: AI Compilers")).toHaveAttribute(
+        "srcdoc",
+        "<article>Re-extracted issue 42</article>"
+      )
+    })
+  })
+
+  it("reports partial failures via error toast when re-extracting entries", async () => {
+    mockedApi.reextractNewsletterEntries.mockResolvedValueOnce({
+      processed: 5,
+      updated: 3,
+      failed: 2,
+    })
+
+    render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Apply Extraction to All Entries/i })
+      ).toBeInTheDocument()
+    })
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Apply Extraction to All Entries/i })
+    )
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Re-extract/i }))
+
+    await waitFor(() => {
+      expect(mockedToast.error).toHaveBeenCalledWith(
+        "Re-extracted 3 of 5 entries, 2 failed."
+      )
     })
   })
 })

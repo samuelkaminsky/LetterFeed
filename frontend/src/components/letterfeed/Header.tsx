@@ -1,19 +1,38 @@
 "use client"
 
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { Button } from "@/components/ui/button"
 import { getSyncStatus, processEmails, type SyncStatus } from "@/lib/api"
+import {
+  applyTheme,
+  getStoredTheme,
+  getThemeServerSnapshot,
+  nextTheme,
+  setStoredTheme,
+  subscribeTheme,
+  type ThemePreference,
+} from "@/lib/theme"
 import { isToastedError } from "@/lib/utils"
 import { useAuth } from "@/hooks/useAuth"
-import { LogOut, Mail, Plus, Settings, Loader2 } from "lucide-react"
+import { Compass, LogOut, Mail, Monitor, Moon, Plus, Settings, Sun, Loader2 } from "lucide-react"
 import Image from "next/image"
 import { toast } from "sonner"
 
 const POLL_INTERVAL_MS = 2000
 const MAX_POLL_ATTEMPTS = 15
 
+const THEME_META: Record<
+  ThemePreference,
+  { label: string; title: string; nextLabel: string }
+> = {
+  system: { label: "System", title: "Theme: System (click for Light)", nextLabel: "Light" },
+  light: { label: "Light", title: "Theme: Light (click for Dark)", nextLabel: "Dark" },
+  dark: { label: "Dark", title: "Theme: Dark (click for System)", nextLabel: "System" },
+}
+
 interface HeaderProps {
   onOpenAddNewsletter: () => void
+  onOpenDiscover?: () => void
   onOpenSettings: () => void
   onProcessSuccess?: () => void
   onSyncStatusChange?: (status: SyncStatus) => void
@@ -36,14 +55,20 @@ async function safeGetSyncStatus(): Promise<SyncStatus | undefined> {
 
 export function Header({
   onOpenAddNewsletter,
+  onOpenDiscover,
   onOpenSettings,
   onProcessSuccess,
   onSyncStatusChange,
 }: HeaderProps) {
   const { logout, isAuthEnabled } = useAuth()
+  const theme = useSyncExternalStore(subscribeTheme, getStoredTheme, getThemeServerSnapshot)
   const [isProcessing, setIsProcessing] = useState(false)
   const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const isMountedRef = useRef(true)
+
+  useEffect(() => {
+    applyTheme(theme)
+  }, [theme])
 
   useEffect(() => {
     isMountedRef.current = true
@@ -130,6 +155,13 @@ export function Header({
     }
   }
 
+  const handleCycleTheme = () => {
+    setStoredTheme(nextTheme(theme))
+  }
+
+  const themeMeta = THEME_META[theme]
+  const ThemeIcon = theme === "light" ? Sun : theme === "dark" ? Moon : Monitor
+
   return (
     <header className="flex flex-col md:flex-row items-center justify-between mb-8">
       <div className="flex items-center gap-4 mb-4 md:mb-0">
@@ -154,6 +186,13 @@ export function Header({
           Add Newsletter
         </Button>
 
+        {onOpenDiscover && (
+          <Button variant="outline" onClick={onOpenDiscover} disabled={isProcessing}>
+            <Compass className="w-4 h-4 mr-2" />
+            Discover
+          </Button>
+        )}
+
         <Button variant="outline" onClick={handleProcessEmails} disabled={isProcessing}>
           {isProcessing ? (
             <Loader2 className="w-4 h-4 mr-2 motion-safe:animate-spin" />
@@ -166,6 +205,17 @@ export function Header({
         <Button variant="outline" onClick={onOpenSettings} disabled={isProcessing}>
           <Settings className="w-4 h-4 mr-2" />
           Settings
+        </Button>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="icon"
+          onClick={handleCycleTheme}
+          title={themeMeta.title}
+          aria-label={`Theme: ${themeMeta.label} (switch to ${themeMeta.nextLabel})`}
+        >
+          <ThemeIcon className="w-4 h-4" />
         </Button>
 
         {isAuthEnabled && (

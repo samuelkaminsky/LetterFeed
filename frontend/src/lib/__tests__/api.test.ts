@@ -9,6 +9,11 @@ import {
   getNewsletterEntries,
   deleteNewsletterEntry,
   previewExtractHtml,
+  reextractNewsletterEntries,
+  exportNewsletterConfig,
+  importNewsletterConfig,
+  discoverInboxSenders,
+  getDatabaseStats,
   getSettings,
   updateSettings,
   getImapFolders,
@@ -574,6 +579,102 @@ describe("API Functions", () => {
         credentials: "same-origin",
       })
       expect(getBackupDownloadUrl()).toBe(`${API_BASE_URL}/imap/backup`)
+    })
+
+    it("discovers inbox senders with default and custom options", async () => {
+      const response = {
+        folder: "INBOX",
+        scanned_messages: 10,
+        candidates: [
+          {
+            email: "news@example.com",
+            name: "News",
+            count: 3,
+            latest_subject: "Hello",
+            latest_date: "2026-12-18T10:00:00Z",
+            list_id: "news.example.com",
+            has_unsubscribe: true,
+          },
+        ],
+      }
+      mockFetch(response)
+      await expect(discoverInboxSenders()).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(
+        `${API_BASE_URL}/imap/discover?days=30&limit=50`,
+        { credentials: "same-origin" }
+      )
+
+      mockFetch(response)
+      await expect(
+        discoverInboxSenders({ days: 7, folder: "Newsletters", limit: 25 })
+      ).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(
+        `${API_BASE_URL}/imap/discover?days=7&folder=Newsletters&limit=25`,
+        { credentials: "same-origin" }
+      )
+    })
+
+    it("fetches database stats suppressing toast by default", async () => {
+      const stats = {
+        database_size_bytes: 2048,
+        total_newsletters: 3,
+        active_newsletters: 2,
+        paused_newsletters: 1,
+        total_entries: 42,
+        oldest_entry_at: "2026-10-01T00:00:00Z",
+        newest_entry_at: "2026-12-20T00:00:00Z",
+        feed_retention_days: 90,
+      }
+      mockFetch(stats)
+      await expect(getDatabaseStats()).resolves.toEqual(stats)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/imap/stats`, {
+        credentials: "same-origin",
+      })
+
+      mockFetchError({ detail: "Unavailable" }, "Internal Server Error", 500)
+      await expect(getDatabaseStats()).rejects.toThrow("Unavailable")
+      expect(toast.error).not.toHaveBeenCalled()
+    })
+
+    it("exports and imports newsletter config and re-extracts entries", async () => {
+      const exported = {
+        version: 1,
+        exported_at: "2026-12-20T00:00:00Z",
+        newsletters: [{ name: "Daily", sender_emails: ["daily@example.com"] }],
+      }
+      mockFetch(exported)
+      await expect(exportNewsletterConfig()).resolves.toEqual(exported)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/export`, {
+        credentials: "same-origin",
+      })
+
+      const importResult = { created: 1, skipped: 0, errors: [] }
+      mockFetch(importResult)
+      await expect(importNewsletterConfig(exported.newsletters, false)).resolves.toEqual(
+        importResult
+      )
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          newsletters: exported.newsletters,
+          skip_existing: false,
+        }),
+        credentials: "same-origin",
+      })
+
+      const reextractResult = { processed: 5, updated: 4, failed: 1 }
+      mockFetch(reextractResult)
+      await expect(reextractNewsletterEntries("nl/1")).resolves.toEqual(
+        reextractResult
+      )
+      expect(fetch).toHaveBeenLastCalledWith(
+        `${API_BASE_URL}/newsletters/nl%2F1/reextract-entries`,
+        {
+          method: "POST",
+          credentials: "same-origin",
+        }
+      )
     })
   })
 
