@@ -3,12 +3,14 @@ import threading
 from datetime import UTC, datetime, timedelta
 
 from nanoid import generate
+from sqlalchemy import text
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.core.sanitization import sanitize_html
 from app.models.entries import Entry
+from app.models.settings import Settings as SettingsModel
 from app.schemas.entries import EntryCreate
 
 logger = get_logger(__name__)
@@ -124,6 +126,7 @@ def clear_latest_timestamp_cache() -> None:
 # is process-local and assumes a single worker (see clear_latest_timestamp_cache).
 _metadata_version = secrets.token_hex(8)
 _metadata_version_lock = threading.Lock()
+_metadata_persist_lock = threading.Lock()
 
 
 def get_metadata_version() -> str:
@@ -132,11 +135,51 @@ def get_metadata_version() -> str:
         return _metadata_version
 
 
-def bump_metadata_version() -> None:
-    """Invalidate feed ETags after a newsletter metadata change."""
+def init_metadata_version_from_db(db: Session) -> str:
+    """Load the persisted metadata version from settings, generating one if absent."""
     global _metadata_version
-    with _metadata_version_lock:
-        _metadata_version = secrets.token_hex(8)
+    with _metadata_persist_lock:
+        db_settings = db.query(SettingsModel).first()
+        if db_settings and db_settings.metadata_version:
+            version = db_settings.metadata_version
+        else:
+            version = secrets.token_hex(8)
+            if db_settings is not None:
+                try:
+                    db_settings.metadata_version = version
+                    db.commit()
+                except Exception as e:
+                    db.rollback()
+                    logger.warning(f"Failed to persist initial metadata_version: {e}")
+        with _metadata_version_lock:
+            _metadata_version = version
+        return version
+
+
+def bump_metadata_version(db: Session | None = None) -> str:
+    """Invalidate feed ETags after a newsletter or settings metadata change."""
+    global _metadata_version
+    with _metadata_persist_lock:
+        new_version = secrets.token_hex(8)
+        with _metadata_version_lock:
+            _metadata_version = new_version
+        if db is not None:
+            try:
+                db_settings = db.query(SettingsModel).first()
+                if db_settings is not None:
+                    db_settings.metadata_version = new_version
+                    db.commit()
+            except Exception as e:
+                db.rollback()
+                logger.warning(f"Failed to persist metadata_version: {e}")
+        return new_version
+
+
+def _normalize_received_at(received_at: datetime | None) -> datetime | None:
+    """Convert timezone-aware datetimes to naive UTC for consistent SQLite storage."""
+    if received_at is None or received_at.tzinfo is None:
+        return received_at
+    return received_at.astimezone(UTC).replace(tzinfo=None)
 
 
 def create_entry(
@@ -152,6 +195,8 @@ def create_entry(
     )
 
     entry_data = entry.model_dump()
+    if entry_data.get("received_at") is not None:
+        entry_data["received_at"] = _normalize_received_at(entry_data["received_at"])
     if sanitize:
         entry_data["body"] = sanitize_html(entry_data.get("body", ""))
 
@@ -170,6 +215,30 @@ def create_entry(
         db.rollback()
         logger.error(f"Failed to create entry: {e}", exc_info=True)
         raise
+
+
+def delete_entry(db: Session, newsletter_id: str, entry_id: str) -> bool:
+    """Delete a single entry belonging to a newsletter."""
+    db_entry = (
+        db.query(Entry)
+        .filter(Entry.id == entry_id, Entry.newsletter_id == newsletter_id)
+        .first()
+    )
+    if db_entry is None:
+        return False
+
+    try:
+        db.delete(db_entry)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Failed to delete entry id={entry_id}: {e}", exc_info=True)
+        raise
+
+    clear_latest_timestamp_cache()
+    bump_metadata_version(db)
+    logger.info(f"Deleted entry id={entry_id} from newsletter_id={newsletter_id}")
+    return True
 
 
 def purge_old_entries(db: Session) -> int:
@@ -195,7 +264,13 @@ def purge_old_entries(db: Session) -> int:
             # Purging never advances the latest-entry timestamp, so the ETag
             # must be invalidated explicitly or cached feeds keep serving the
             # aged-out entries.
-            bump_metadata_version()
+            bump_metadata_version(db)
+            try:
+                if db.get_bind().dialect.name == "sqlite":
+                    db.execute(text("PRAGMA optimize"))
+                    db.execute(text("PRAGMA wal_checkpoint(PASSIVE)"))
+            except Exception as e:
+                logger.warning(f"SQLite post-purge maintenance failed: {e}")
         return deleted_count
     except Exception as e:
         db.rollback()

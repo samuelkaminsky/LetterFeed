@@ -538,9 +538,435 @@ def test_sender_email_normalization_and_case_insensitive_update(db_session: Sess
         ),
     )
     assert updated is not None
-    assert updated != "conflict"
     assert updated.is_active is False
     assert {s.email for s in updated.senders} == {
         "second@example.com",
         "third@example.com",
     }
+
+
+def test_update_newsletter_slug_conflict_raises(db_session: Session):
+    """Updating a newsletter to an existing slug raises SlugConflictError."""
+    import pytest
+
+    from app.crud.newsletters import SlugConflictError
+
+    first = create_newsletter(
+        db_session,
+        NewsletterCreate(
+            name="First NL", slug="first-slug", sender_emails=["one@example.com"]
+        ),
+    )
+    create_newsletter(
+        db_session,
+        NewsletterCreate(
+            name="Second NL", slug="second-slug", sender_emails=["two@example.com"]
+        ),
+    )
+    assert first is not None
+
+    with pytest.raises(SlugConflictError):
+        update_newsletter(
+            db_session,
+            first.id,
+            NewsletterUpdate(
+                name="First NL",
+                slug="second-slug",
+                sender_emails=["one@example.com"],
+            ),
+        )
+
+
+def test_newsletter_tags_filters_and_last_received_at(db_session: Session):
+    """Tags serialize to comma-separated text, blank filters become None, and last_received_at tracks latest entry."""
+    nl = create_newsletter(
+        db_session,
+        NewsletterCreate(
+            name="Tagged NL",
+            sender_emails=["tagged@example.com"],
+            tags=[" Tech ", "ai", "TECH", "", "daily_digest"],
+            subject_filter="  Weekly Issue  ",
+            list_id_filter="   ",
+        ),
+    )
+    assert nl is not None
+    assert nl.tags == "tech,ai,daily_digest"
+    assert nl.subject_filter == "Weekly Issue"
+    assert nl.list_id_filter is None
+    assert nl.last_received_at is None
+
+    from app.schemas.newsletters import Newsletter as NewsletterSchema
+
+    serialized = NewsletterSchema.model_validate(nl)
+    assert serialized.tags == ["tech", "ai", "daily_digest"]
+    assert serialized.last_received_at is None
+
+    t1 = datetime(2026, 2, 1, 10, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 2, 2, 12, 30, 0, tzinfo=UTC)
+    create_entry(
+        db_session,
+        EntryCreate(
+            subject="Old",
+            body="<p>1</p>",
+            message_id=f"<{uuid.uuid4()}@test.com>",
+            received_at=t1,
+        ),
+        nl.id,
+    )
+    create_entry(
+        db_session,
+        EntryCreate(
+            subject="New",
+            body="<p>2</p>",
+            message_id=f"<{uuid.uuid4()}@test.com>",
+            received_at=t2,
+        ),
+        nl.id,
+    )
+
+    fetched = get_newsletter_by_identifier(db_session, nl.id)
+    assert fetched is not None
+    assert fetched.entries_count == 2
+    assert fetched.last_received_at == t2.replace(tzinfo=None)
+
+    updated = update_newsletter(
+        db_session,
+        nl.id,
+        NewsletterUpdate(
+            name="Tagged NL",
+            sender_emails=["tagged@example.com"],
+            tags=[],
+            subject_filter="",
+            list_id_filter="<list.example.com>",
+        ),
+    )
+    assert updated is not None
+    assert updated.tags is None
+    assert updated.subject_filter is None
+    assert updated.list_id_filter == "<list.example.com>"
+
+
+def test_newsletter_tag_validation_rejects_invalid_values():
+    """Tag validator rejects invalid characters, overly long tags, and >20 tags."""
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        NewsletterCreate(
+            name="Bad Char",
+            sender_emails=["a@example.com"],
+            tags=["bad!tag"],
+        )
+
+    with pytest.raises(ValidationError):
+        NewsletterCreate(
+            name="Too Long",
+            sender_emails=["a@example.com"],
+            tags=["a" * 41],
+        )
+
+    with pytest.raises(ValidationError):
+        NewsletterCreate(
+            name="Too Many",
+            sender_emails=["a@example.com"],
+            tags=[f"tag-{i}" for i in range(21)],
+        )
+
+
+def test_get_newsletters_deterministic_sorting_and_tag_lookup(db_session: Session):
+    """get_newsletters sorts case-insensitively by name then ID; tag lookup matches exact tokens."""
+    from app.crud.newsletters import get_newsletters_by_tag
+
+    nl_b = create_newsletter(
+        db_session,
+        NewsletterCreate(
+            name="beta",
+            sender_emails=["b@example.com"],
+            tags=["email", "daily"],
+        ),
+    )
+    nl_a1 = create_newsletter(
+        db_session,
+        NewsletterCreate(
+            name="Alpha",
+            sender_emails=["a1@example.com"],
+            tags=["AI", "news"],
+        ),
+    )
+    nl_a2 = create_newsletter(
+        db_session,
+        NewsletterCreate(
+            name="alpha",
+            sender_emails=["a2@example.com"],
+            tags=["tech"],
+        ),
+    )
+    assert nl_a1 and nl_a2 and nl_b
+
+    listed = get_newsletters(db_session)
+    expected_alpha_ids = sorted([nl_a1.id, nl_a2.id])
+    assert [n.id for n in listed] == [*expected_alpha_ids, nl_b.id]
+
+    ai_matches = get_newsletters_by_tag(db_session, " ai ")
+    assert [n.id for n in ai_matches] == [nl_a1.id]
+    assert get_newsletters_by_tag(db_session, "   ") == []
+
+
+def test_create_entry_normalizes_received_at_to_utc(db_session: Session):
+    """Timezone-aware received_at values are normalized to naive UTC before storage."""
+    from datetime import timezone
+
+    nl = create_newsletter(
+        db_session,
+        NewsletterCreate(name="TZ NL", sender_emails=["tz@example.com"]),
+    )
+    assert nl is not None
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    aware_dt = datetime(2026, 3, 10, 18, 0, 0, tzinfo=ist)
+    entry_aware = create_entry(
+        db_session,
+        EntryCreate(
+            subject="Aware",
+            body="<p>Body</p>",
+            message_id=f"<{uuid.uuid4()}@test.com>",
+            received_at=aware_dt,
+        ),
+        nl.id,
+    )
+    assert entry_aware.received_at == datetime(2026, 3, 10, 12, 30, 0)
+
+    naive_dt = datetime(2026, 3, 10, 9, 15, 0)
+    entry_naive = create_entry(
+        db_session,
+        EntryCreate(
+            subject="Naive",
+            body="<p>Body</p>",
+            message_id=f"<{uuid.uuid4()}@test.com>",
+            received_at=naive_dt,
+        ),
+        nl.id,
+    )
+    assert entry_naive.received_at == naive_dt
+
+
+def test_delete_entry_and_purge_sqlite_maintenance(db_session: Session, monkeypatch):
+    """delete_entry and purge_old_entries bump persisted metadata_version and run SQLite PRAGMAs."""
+    from sqlalchemy import event
+
+    from app.core.config import settings
+    from app.core.database import engine
+    from app.crud.entries import delete_entry, purge_old_entries
+    from app.crud.settings import create_initial_settings
+
+    create_initial_settings(db_session)
+    db_settings = db_session.query(SettingsModel).first()
+    assert db_settings is not None
+    assert db_settings.metadata_version is not None
+    v0 = db_settings.metadata_version
+
+    nl = create_newsletter(
+        db_session,
+        NewsletterCreate(name="Entry Ops NL", sender_emails=["ops@example.com"]),
+    )
+    assert nl is not None
+    entry = create_entry(
+        db_session,
+        EntryCreate(
+            subject="Delete Me",
+            body="<p>Body</p>",
+            message_id=f"<{uuid.uuid4()}@test.com>",
+        ),
+        nl.id,
+    )
+
+    db_session.refresh(db_settings)
+    v1 = db_settings.metadata_version
+    assert v1 != v0
+
+    assert delete_entry(db_session, nl.id, "missing-id") is False
+    assert delete_entry(db_session, "wrong-nl", entry.id) is False
+    assert delete_entry(db_session, nl.id, entry.id) is True
+
+    db_session.refresh(db_settings)
+    v2 = db_settings.metadata_version
+    assert v2 != v1
+    assert db_session.query(Entry).filter(Entry.id == entry.id).count() == 0
+
+    old_entry = create_entry(
+        db_session,
+        EntryCreate(
+            subject="Old Entry",
+            body="<p>Old</p>",
+            message_id=f"<{uuid.uuid4()}@test.com>",
+            received_at=datetime.now(UTC) - timedelta(days=45),
+        ),
+        nl.id,
+    )
+    assert old_entry.id
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(conn, cursor, statement, parameters, context, executemany):
+        executed_sql.append(statement)
+
+    monkeypatch.setitem(settings.__dict__, "feed_retention_days", 7)
+    event.listen(engine, "before_cursor_execute", _capture_sql)
+    try:
+        assert purge_old_entries(db_session) == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_sql)
+
+    db_session.refresh(db_settings)
+    assert db_settings.metadata_version != v2
+    assert any("PRAGMA optimize" in sql for sql in executed_sql)
+    assert any("PRAGMA wal_checkpoint(PASSIVE)" in sql for sql in executed_sql)
+
+
+def test_get_settings_backfills_missing_metadata_version(db_session: Session):
+    """get_settings lazily generates metadata_version for legacy rows missing it."""
+    from app.crud.settings import create_initial_settings
+
+    create_initial_settings(db_session)
+    db_settings = db_session.query(SettingsModel).first()
+    assert db_settings is not None
+    assert db_settings.metadata_version is not None
+
+    db_settings.metadata_version = None
+    db_session.commit()
+
+    get_settings(db_session)
+    db_session.refresh(db_settings)
+    assert db_settings.metadata_version is not None
+
+
+def test_rotate_newsletter_id_and_endpoints(client, db_session: Session):
+    """rotate_newsletter_id preserves fields/senders/entries/slug and retires old caches."""
+    from app.crud.feed_cache import _feed_gzip_cache, _feed_memory_cache
+    from app.crud.newsletters import rotate_newsletter_id
+    from app.crud.settings import create_initial_settings
+    from app.models.feed_cache import FeedCache
+
+    create_initial_settings(db_session)
+    db_settings = db_session.query(SettingsModel).first()
+    assert db_settings is not None
+
+    assert rotate_newsletter_id(db_session, "nonexistent") is None
+    assert client.post("/newsletters/nonexistent/rotate-id").status_code == 404
+
+    create_res = client.post(
+        "/newsletters",
+        json={
+            "name": "Rotate NL",
+            "slug": "rotate-slug",
+            "sender_emails": ["a@example.com", "*@example.org"],
+            "tags": ["news", "tech"],
+            "subject_filter": "Digest",
+            "list_id_filter": "<digest.example.com>",
+            "extract_content": True,
+        },
+    )
+    assert create_res.status_code == 200
+    old_id = create_res.json()["id"]
+
+    base_time = datetime.now(UTC) - timedelta(minutes=10)
+    entry_ids = []
+    for i in range(3):
+        entry_res = client.post(
+            f"/newsletters/{old_id}/entries",
+            json={
+                "subject": f"Entry {i}",
+                "body": f"<p>Body {i}</p>",
+                "message_id": f"<rotate-{i}@test.com>",
+                "received_at": (base_time + timedelta(minutes=i)).isoformat(),
+            },
+        )
+        assert entry_res.status_code == 200
+        entry_ids.append(entry_res.json()["id"])
+
+    # Warm feed + gzip cache for old ID.
+    warm_res = client.get(f"/feeds/{old_id}", headers={"Accept-Encoding": "gzip"})
+    assert warm_res.status_code == 200
+    assert db_session.query(FeedCache).filter(FeedCache.feed_id == old_id).count() == 1
+    assert old_id in _feed_memory_cache
+
+    v_before = db_settings.metadata_version
+
+    # Rotate using slug.
+    rotate_res = client.post("/newsletters/rotate-slug/rotate-id")
+    assert rotate_res.status_code == 200
+    rotated = rotate_res.json()
+    new_id = rotated["id"]
+
+    assert new_id != old_id
+    assert rotated["slug"] == "rotate-slug"
+    assert rotated["name"] == "Rotate NL"
+    assert rotated["tags"] == ["news", "tech"]
+    assert rotated["subject_filter"] == "Digest"
+    assert rotated["list_id_filter"] == "<digest.example.com>"
+    assert rotated["extract_content"] is True
+    assert rotated["entries_count"] == 3
+    assert {s["email"] for s in rotated["senders"]} == {
+        "a@example.com",
+        "*@example.org",
+    }
+
+    assert db_session.query(FeedCache).filter(FeedCache.feed_id == old_id).count() == 0
+    assert old_id not in _feed_memory_cache
+    assert old_id not in _feed_gzip_cache
+    assert client.get(f"/feeds/{old_id}").status_code == 404
+    assert client.get(f"/feeds/{new_id}").status_code == 200
+    slug_feed = client.get("/feeds/rotate-slug")
+    assert slug_feed.status_code == 200
+    assert slug_feed.text.count("<entry>") == 3
+
+    db_session.refresh(db_settings)
+    assert db_settings.metadata_version != v_before
+
+    # Paginated list entries endpoint.
+    assert client.get("/newsletters/missing/entries").status_code == 404
+    assert client.get(f"/newsletters/{new_id}/entries?limit=101").status_code == 422
+    page = client.get(f"/newsletters/{new_id}/entries?skip=1&limit=1")
+    assert page.status_code == 200
+    assert [item["subject"] for item in page.json()] == ["Entry 1"]
+
+    # Delete entry endpoint.
+    assert (
+        client.delete(f"/newsletters/missing/entries/{entry_ids[0]}").status_code == 404
+    )
+    assert client.delete(f"/newsletters/{new_id}/entries/missing").status_code == 404
+    del_res = client.delete(f"/newsletters/{new_id}/entries/{entry_ids[0]}")
+    assert del_res.status_code == 200
+    assert del_res.json() == {"deleted": True, "id": entry_ids[0]}
+    assert len(client.get(f"/newsletters/{new_id}/entries").json()) == 2
+
+
+def test_preview_extract_endpoint(client):
+    """preview-extract returns sanitized raw HTML and extracted HTML with safe fallback."""
+    html = (
+        "<html><body><script>alert(1)</script>"
+        "<article><h1>Headline</h1><p>Main article body text "
+        "with enough content for readability extraction to keep it.</p></article>"
+        "</body></html>"
+    )
+    res = client.post("/newsletters/preview-extract", json={"html": html})
+    assert res.status_code == 200
+    data = res.json()
+    assert "<script" not in data["raw_sanitized"]
+    assert "<script" not in data["extracted"]
+    assert "Main article body text" in data["raw_sanitized"]
+    assert "Main article body text" in data["extracted"]
+
+    # Fallback when readability raises an error.
+    with patch("app.routers.newsletters.Document", side_effect=RuntimeError("boom")):
+        fallback_res = client.post(
+            "/newsletters/preview-extract", json={"html": "<p>Safe fallback</p>"}
+        )
+    assert fallback_res.status_code == 200
+    fallback_data = fallback_res.json()
+    assert fallback_data["extracted"] == fallback_data["raw_sanitized"]
+    assert "Safe fallback" in fallback_data["extracted"]
+
+    empty_res = client.post("/newsletters/preview-extract", json={"html": ""})
+    assert empty_res.status_code == 200
+    assert empty_res.json() == {"raw_sanitized": "", "extracted": ""}

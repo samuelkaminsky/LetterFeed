@@ -16,6 +16,9 @@ class Newsletter(Base):
     move_to_folder = Column(String, nullable=True)
     is_active = Column(Boolean, default=True)
     extract_content = Column(Boolean, default=False)
+    tags = Column(String, nullable=True)
+    subject_filter = Column(String, nullable=True)
+    list_id_filter = Column(String, nullable=True)
 
     senders = relationship(
         "Sender",
