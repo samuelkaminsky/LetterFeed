@@ -26,6 +26,12 @@ class Newsletter(Base):
     tags: Mapped[str | None] = mapped_column(String, nullable=True)
     subject_filter: Mapped[str | None] = mapped_column(String, nullable=True)
     list_id_filter: Mapped[str | None] = mapped_column(String, nullable=True)
+    mark_as_read: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=None
+    )
+    keep_in_folder: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=False
+    )
 
     senders: Mapped[list["Sender"]] = relationship(
         "Sender",

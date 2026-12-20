@@ -204,6 +204,7 @@ def test_start_scheduler_with_interval(
         run_date=fixed_now,
         id="initial_email_check",
         replace_existing=True,
+        misfire_grace_time=60,
     )
     mock_scheduler.start.assert_called_once()
 
