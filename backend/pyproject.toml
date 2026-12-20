@@ -52,7 +52,11 @@ convention = "google"
 known-first-party = ["app"]
 
 [tool.mypy]
-python_executable=".venv/bin/python"
+python_executable = ".venv/bin/python"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+exclude = ["alembic", "app/tests"]
 
 [tool.pyright]
 venvPath='.'
@@ -62,6 +66,7 @@ include="app"
 [dependency-groups]
 test = [
     "httpx>=0.28.1",
+    "mypy>=2.5.0",
     "pre-commit>=4.2.0",
     "pytest>=8.4.1",
     "ruff>=0.12.3",
