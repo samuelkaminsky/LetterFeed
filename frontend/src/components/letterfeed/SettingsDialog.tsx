@@ -31,6 +31,8 @@ import { toast } from "sonner"
 
 const toFormState = (settings: AppSettings): SettingsCreate => ({
   imap_server: settings.imap_server,
+  imap_port: settings.imap_port ?? 993,
+  imap_use_starttls: settings.imap_use_starttls ?? false,
   imap_username: settings.imap_username,
   imap_password: "",
   search_folder: settings.search_folder,
@@ -174,6 +176,39 @@ export function SettingsDialog({
                 placeholder="imap.gmail.com"
                 disabled={isSaving || settings.locked_fields.includes("imap_server")}
               />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="imap-port">IMAP Port</Label>
+              <Input
+                id="imap-port"
+                type="number"
+                min={1}
+                max={65535}
+                value={currentSettings.imap_port ?? 993}
+                onChange={(e) => {
+                  const parsed = Number.parseInt(e.target.value, 10)
+                  handleSettingsChange("imap_port", Number.isNaN(parsed) ? 993 : parsed)
+                }}
+                placeholder="993"
+                aria-describedby="imap-port-hint"
+                disabled={isSaving || settings.locked_fields.includes("imap_port")}
+              />
+              <p id="imap-port-hint" className="text-xs text-muted-foreground">
+                993 (SSL) / 143 (STARTTLS)
+              </p>
+            </div>
+            <div className="flex items-center space-x-2">
+              <Checkbox
+                id="imap-use-starttls"
+                checked={currentSettings.imap_use_starttls ?? false}
+                onCheckedChange={(checked) =>
+                  handleSettingsChange("imap_use_starttls", !!checked)
+                }
+                disabled={isSaving || settings.locked_fields.includes("imap_use_starttls")}
+              />
+              <Label htmlFor="imap-use-starttls" className="text-sm font-normal">
+                Use STARTTLS
+              </Label>
             </div>
             <div className="space-y-2">
               <Label htmlFor="imap-username">IMAP Username</Label>

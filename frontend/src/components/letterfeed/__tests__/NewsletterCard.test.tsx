@@ -1,13 +1,33 @@
 import React from "react"
-import { render, screen, fireEvent } from "@testing-library/react"
+import { render, screen, fireEvent, waitFor } from "@testing-library/react"
 import "@testing-library/jest-dom"
 import { NewsletterCard } from "../NewsletterCard"
-import { Newsletter, getFeedUrl } from "@/lib/api"
+import { Newsletter, getFeedUrl, type FeedFormat } from "@/lib/api"
+
+jest.mock("sonner", () => ({
+  toast: {
+    success: jest.fn(),
+    error: jest.fn(),
+  },
+}))
+
+const writeText = jest.fn().mockResolvedValue(undefined)
+Object.assign(navigator, {
+  clipboard: {
+    writeText,
+  },
+})
 
 // Mock the getFeedUrl function
 jest.mock("@/lib/api", () => ({
   ...jest.requireActual("@/lib/api"),
-  getFeedUrl: jest.fn((newsletter: Newsletter) => `http://mock-api/feeds/${newsletter.slug || newsletter.id}`),
+  getFeedUrl: jest.fn(
+    (newsletter: Newsletter, isAuthEnabled = true, format: FeedFormat = "atom") => {
+      void isAuthEnabled
+      const base = `http://mock-api/feeds/${newsletter.slug || newsletter.id}`
+      return format === "atom" ? base : `${base}?format=${format}`
+    }
+  ),
 }))
 
 const mockNewsletter: Newsletter = {
@@ -41,12 +61,50 @@ describe("NewsletterCard", () => {
     const feedLink = screen.getByRole("link")
     expect(feedLink).toHaveAttribute("href", "http://mock-api/feeds/tech-weekly")
     expect(screen.getByText("http://mock-api/feeds/tech-weekly")).toBeInTheDocument()
-    expect(getFeedUrl).toHaveBeenCalledWith(mockNewsletter, true)
+    expect(getFeedUrl).toHaveBeenCalledWith(mockNewsletter, true, "atom")
   })
 
   it("passes isAuthEnabled to getFeedUrl", () => {
     render(<NewsletterCard newsletter={mockNewsletter} onEdit={jest.fn()} isAuthEnabled={false} />)
-    expect(getFeedUrl).toHaveBeenCalledWith(mockNewsletter, false)
+    expect(getFeedUrl).toHaveBeenCalledWith(mockNewsletter, false, "atom")
+  })
+
+  it("switches feed format between Atom, RSS, and JSON and updates link and copy URL", async () => {
+    render(<NewsletterCard newsletter={mockNewsletter} onEdit={jest.fn()} />)
+
+    const group = screen.getByRole("group", { name: "Feed format" })
+    expect(group).toBeInTheDocument()
+
+    const atomBtn = screen.getByRole("button", { name: "Atom" })
+    const rssBtn = screen.getByRole("button", { name: "RSS" })
+    const jsonBtn = screen.getByRole("button", { name: "JSON" })
+
+    expect(atomBtn).toHaveAttribute("aria-pressed", "true")
+    expect(rssBtn).toHaveAttribute("aria-pressed", "false")
+    expect(jsonBtn).toHaveAttribute("aria-pressed", "false")
+
+    fireEvent.click(rssBtn)
+    expect(rssBtn).toHaveAttribute("aria-pressed", "true")
+    expect(atomBtn).toHaveAttribute("aria-pressed", "false")
+    expect(getFeedUrl).toHaveBeenLastCalledWith(mockNewsletter, true, "rss")
+    expect(screen.getByRole("link")).toHaveAttribute(
+      "href",
+      "http://mock-api/feeds/tech-weekly?format=rss"
+    )
+    expect(screen.getByText("http://mock-api/feeds/tech-weekly?format=rss")).toBeInTheDocument()
+
+    fireEvent.click(jsonBtn)
+    expect(jsonBtn).toHaveAttribute("aria-pressed", "true")
+    expect(getFeedUrl).toHaveBeenLastCalledWith(mockNewsletter, true, "json")
+    expect(screen.getByRole("link")).toHaveAttribute(
+      "href",
+      "http://mock-api/feeds/tech-weekly?format=json"
+    )
+
+    fireEvent.click(screen.getByTitle("Copy RSS URL"))
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("http://mock-api/feeds/tech-weekly?format=json")
+    })
   })
 
   it('renders a "Paused" badge when newsletter is inactive', () => {

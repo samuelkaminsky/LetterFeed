@@ -19,6 +19,15 @@ export interface Entry {
     received_at: string;
 }
 
+export interface SyncRun {
+    id?: number | null;
+    started_at: string;
+    finished_at: string | null;
+    status: "success" | "error";
+    emails_processed: number;
+    error: string | null;
+}
+
 export interface SyncStatus {
     is_running: boolean;
     last_run_at: string | null;
@@ -27,6 +36,14 @@ export interface SyncStatus {
     last_error: string | null;
     last_emails_processed: number;
     next_run_at: string | null;
+    consecutive_failures?: number;
+    recent_runs?: SyncRun[];
+}
+
+export interface BackfillResponse {
+    checked: number;
+    ingested: number;
+    skipped_existing: number;
 }
 
 export interface PreviewExtractResponse {
@@ -79,6 +96,8 @@ export interface NewsletterUpdate {
 export interface Settings {
     id: number;
     imap_server: string;
+    imap_port?: number;
+    imap_use_starttls?: boolean;
     imap_username: string;
     search_folder: string;
     move_to_folder?: string | null;
@@ -93,6 +112,8 @@ export interface Settings {
 
 export interface SettingsCreate {
     imap_server: string;
+    imap_port?: number;
+    imap_use_starttls?: boolean;
     imap_username: string;
     imap_password?: string | null;
     search_folder: string;
@@ -247,10 +268,17 @@ export async function getAuthStatus(): Promise<{ auth_enabled: boolean; authenti
     );
 }
 
-export async function login(username: string, password: string): Promise<void> {
+export async function login(
+    username: string,
+    password: string,
+    rememberMe: boolean = false
+): Promise<void> {
     const formData = new URLSearchParams();
     formData.append('username', username);
     formData.append('password', password);
+    if (rememberMe) {
+        formData.append('remember_me', 'true');
+    }
 
     await fetcher<{ access_token: string }>(`${API_BASE_URL}/auth/login`, {
         method: 'POST',
@@ -310,6 +338,26 @@ export async function rotateNewsletterId(id: string): Promise<Newsletter> {
     return fetcher<Newsletter>(`${API_BASE_URL}/newsletters/${encodeURIComponent(id)}/rotate-id`, {
         method: 'POST',
     }, "Failed to rotate newsletter feed URL");
+}
+
+export async function backfillNewsletter(
+    id: string,
+    options: { days?: number; limit?: number } = {}
+): Promise<BackfillResponse> {
+    return fetcher<BackfillResponse>(
+        `${API_BASE_URL}/newsletters/${encodeURIComponent(id)}/backfill`,
+        {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+                days: options.days ?? 7,
+                limit: options.limit ?? 10,
+            }),
+        },
+        "Failed to backfill newsletter emails"
+    );
 }
 
 export async function getNewsletterEntries(
@@ -439,10 +487,11 @@ export function getMasterFeedUrl(
 export function getTagFeedUrl(
     tag: string,
     masterFeedToken?: string | null,
-    format: FeedFormat = "atom"
+    format: FeedFormat = "atom",
+    isAuthEnabled: boolean = true
 ): string {
     const encodedTag = encodeURIComponent(tag);
-    const baseUrl = masterFeedToken
+    const baseUrl = isAuthEnabled && masterFeedToken
         ? `${API_BASE_URL}/feeds/tag/${encodedTag}?token=${encodeURIComponent(masterFeedToken)}`
         : `${API_BASE_URL}/feeds/tag/${encodedTag}`;
     return appendFormatParam(baseUrl, format);

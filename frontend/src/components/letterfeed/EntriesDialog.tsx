@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import {
   Dialog,
   DialogContent,
@@ -50,6 +50,8 @@ export function EntriesDialog({
   const [isExtracting, setIsExtracting] = useState(false)
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
+  const extractRequestIdRef = useRef(0)
+  const loadMoreRequestIdRef = useRef(0)
 
   const newsletterId = newsletter?.id ?? null
 
@@ -95,6 +97,8 @@ export function EntriesDialog({
       })
     return () => {
       active = false
+      extractRequestIdRef.current += 1
+      loadMoreRequestIdRef.current += 1
     }
   }, [isOpen, newsletterId])
 
@@ -116,15 +120,21 @@ export function EntriesDialog({
     : "Original HTML"
 
   const handleSelectEntry = (entryId: string) => {
+    if (entryId !== selectedEntry?.id) {
+      extractRequestIdRef.current += 1
+      setIsExtracting(false)
+    }
     setSelectedEntryId(entryId)
     setIsConfirmingDelete(false)
   }
 
   const handleLoadMore = async () => {
     if (!newsletterId || isLoadingMore) return
+    const requestId = ++loadMoreRequestIdRef.current
     setIsLoadingMore(true)
     try {
       const more = await getNewsletterEntries(newsletterId, entries.length, PAGE_SIZE)
+      if (loadMoreRequestIdRef.current !== requestId) return
       setEntries((prev) => {
         const existingIds = new Set(prev.map((item) => item.id))
         const deduped = more.filter((item) => !existingIds.has(item.id))
@@ -132,9 +142,12 @@ export function EntriesDialog({
       })
       setHasMore(more.length === PAGE_SIZE)
     } catch (error) {
+      if (loadMoreRequestIdRef.current !== requestId) return
       console.error("Failed to load more entries:", error)
     } finally {
-      setIsLoadingMore(false)
+      if (loadMoreRequestIdRef.current === requestId) {
+        setIsLoadingMore(false)
+      }
     }
   }
 
@@ -144,21 +157,26 @@ export function EntriesDialog({
       setPreviewMode((prev) => (prev === "extracted" ? "raw_sanitized" : "extracted"))
       return
     }
+    const requestId = ++extractRequestIdRef.current
     setIsExtracting(true)
     try {
       const result = await previewExtractHtml(selectedEntry.body)
+      if (extractRequestIdRef.current !== requestId) return
       setPreviewCache((prev) => ({
         ...prev,
         [selectedEntry.id]: result,
       }))
       setPreviewMode("extracted")
     } catch (error) {
+      if (extractRequestIdRef.current !== requestId) return
       console.error("Failed to preview readability extraction:", error)
       if (!isToastedError(error)) {
         toast.error(error instanceof Error ? error.message : "Failed to preview extraction.")
       }
     } finally {
-      setIsExtracting(false)
+      if (extractRequestIdRef.current === requestId) {
+        setIsExtracting(false)
+      }
     }
   }
 

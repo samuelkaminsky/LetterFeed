@@ -169,6 +169,30 @@ describe("AuthContext", () => {
     })
   })
 
+  it("forwards rememberMe when passed to login", async () => {
+    mockedApi.getAuthStatus.mockResolvedValue({ auth_enabled: true, authenticated: false })
+    mockedApi.login.mockResolvedValue()
+    render(
+      <AuthProvider>
+        <AuthContext.Consumer>
+          {(value) => (
+            <button onClick={() => value?.login("testuser", "password", true)}>
+              Login Remember
+            </button>
+          )}
+        </AuthContext.Consumer>
+      </AuthProvider>
+    )
+    await waitFor(() => {
+      expect(screen.getByText("Login Remember")).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByText("Login Remember"))
+    await waitFor(() => {
+      expect(mockedApi.login).toHaveBeenCalledWith("testuser", "password", true)
+      expect(push).toHaveBeenCalledWith("/")
+    })
+  })
+
   it("logout awaits apiLogout before clearing auth state and redirecting", async () => {
     mockedApi.getAuthStatus.mockResolvedValue({ auth_enabled: true, authenticated: true })
     let resolveLogout!: () => void
