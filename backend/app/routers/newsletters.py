@@ -1,22 +1,33 @@
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from readability import Document
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.logging import get_logger
-from app.crud.entries import create_entry
+from app.core.sanitization import sanitize_html, strip_control_chars
+from app.crud.entries import create_entry, delete_entry, get_entries_by_newsletter
 from app.crud.feed_cache import delete_cached_feed
 from app.crud.newsletters import (
+    SlugConflictError,
     create_newsletter,
     delete_newsletter,
     get_newsletter_by_identifier,
     get_newsletters,
+    rotate_newsletter_id,
     update_newsletter,
 )
 from app.schemas.entries import Entry, EntryCreate
-from app.schemas.newsletters import Newsletter, NewsletterCreate, NewsletterUpdate
+from app.schemas.newsletters import (
+    DeleteEntryResponse,
+    Newsletter,
+    NewsletterCreate,
+    NewsletterUpdate,
+    PreviewExtractRequest,
+    PreviewExtractResponse,
+)
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -50,6 +61,26 @@ def read_newsletters(
     return newsletters
 
 
+@router.post("/newsletters/preview-extract", response_model=PreviewExtractResponse)
+def preview_extract_html(payload: PreviewExtractRequest) -> PreviewExtractResponse:
+    """Preview sanitized raw HTML alongside readability-extracted HTML."""
+    clean_html = strip_control_chars(payload.html)
+    raw_sanitized = sanitize_html(clean_html)
+    if not clean_html.strip():
+        return PreviewExtractResponse(
+            raw_sanitized=raw_sanitized, extracted=raw_sanitized
+        )
+    try:
+        doc = Document(clean_html)
+        extracted = sanitize_html(doc.summary(html_partial=True))
+        if not extracted.strip():
+            extracted = raw_sanitized
+    except Exception as e:
+        logger.warning(f"Readability extraction failed during preview: {e}")
+        extracted = raw_sanitized
+    return PreviewExtractResponse(raw_sanitized=raw_sanitized, extracted=extracted)
+
+
 @router.get("/newsletters/{newsletter_id}", response_model=Newsletter)
 def read_newsletter(newsletter_id: str, db: Session = Depends(get_db)):
     """Retrieve a single newsletter by its ID."""
@@ -76,9 +107,9 @@ def update_existing_newsletter(
                 f"Newsletter with id={newsletter_id} not found, cannot update"
             )
             raise HTTPException(status_code=404, detail="Newsletter not found")
-        if db_newsletter == "conflict":
-            raise HTTPException(status_code=409, detail="Slug already in use")
         return db_newsletter
+    except SlugConflictError:
+        raise HTTPException(status_code=409, detail="Slug already in use")
     except IntegrityError as e:
         logger.warning(f"Conflict error updating newsletter: {e}")
         raise HTTPException(
@@ -106,6 +137,33 @@ def delete_existing_newsletter(newsletter_id: str, db: Session = Depends(get_db)
     return db_newsletter
 
 
+@router.post("/newsletters/{newsletter_id}/rotate-id", response_model=Newsletter)
+def rotate_existing_newsletter_id(newsletter_id: str, db: Session = Depends(get_db)):
+    """Rotate a newsletter's ID while preserving senders, entries, and slug."""
+    logger.info(f"Request to rotate ID for newsletter with id={newsletter_id}")
+    db_newsletter = rotate_newsletter_id(db, newsletter_id=newsletter_id)
+    if db_newsletter is None:
+        logger.warning(f"Newsletter with id={newsletter_id} not found, cannot rotate")
+        raise HTTPException(status_code=404, detail="Newsletter not found")
+    return db_newsletter
+
+
+@router.get("/newsletters/{newsletter_id}/entries", response_model=list[Entry])
+def read_newsletter_entries(
+    newsletter_id: str,
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    """Retrieve paginated entries for a specific newsletter."""
+    db_newsletter = get_newsletter_by_identifier(db, identifier=newsletter_id)
+    if db_newsletter is None:
+        raise HTTPException(status_code=404, detail="Newsletter not found")
+    return get_entries_by_newsletter(
+        db, newsletter_id=db_newsletter.id, skip=skip, limit=limit
+    )
+
+
 @router.post("/newsletters/{newsletter_id}/entries", response_model=Entry)
 def create_newsletter_entry(
     newsletter_id: str, entry: EntryCreate, db: Session = Depends(get_db)
@@ -119,3 +177,21 @@ def create_newsletter_entry(
         )
         raise HTTPException(status_code=404, detail="Newsletter not found")
     return create_entry(db=db, entry=entry, newsletter_id=db_newsletter.id)
+
+
+@router.delete(
+    "/newsletters/{newsletter_id}/entries/{entry_id}",
+    response_model=DeleteEntryResponse,
+)
+def delete_newsletter_entry(
+    newsletter_id: str,
+    entry_id: str,
+    db: Session = Depends(get_db),
+) -> DeleteEntryResponse:
+    """Delete a single entry belonging to a specific newsletter."""
+    db_newsletter = get_newsletter_by_identifier(db, identifier=newsletter_id)
+    if db_newsletter is None:
+        raise HTTPException(status_code=404, detail="Newsletter not found")
+    if not delete_entry(db, newsletter_id=db_newsletter.id, entry_id=entry_id):
+        raise HTTPException(status_code=404, detail="Entry not found")
+    return DeleteEntryResponse(deleted=True, id=entry_id)

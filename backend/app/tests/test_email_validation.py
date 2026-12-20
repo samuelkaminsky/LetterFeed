@@ -45,3 +45,50 @@ def test_update_newsletter_with_invalid_email(client: TestClient):
     }
     response = client.put(f"/newsletters/{newsletter_id}", json=update_data)
     assert response.status_code == 422
+
+
+def test_create_newsletter_with_valid_wildcard_senders(client: TestClient):
+    """Wildcard patterns in the local-part are accepted, lowercased, and deduplicated."""
+    newsletter_data = {
+        "name": "Wildcard Test",
+        "sender_emails": [
+            "News-*@Substack.COM",
+            "news-*@substack.com",
+            "*@EXAMPLE.COM",
+            "regular@example.org",
+        ],
+    }
+    response = client.post("/newsletters", json=newsletter_data)
+    assert response.status_code == 200
+    senders = [s["email"] for s in response.json()["senders"]]
+    assert senders == [
+        "news-*@substack.com",
+        "*@example.com",
+        "regular@example.org",
+    ]
+
+
+def test_create_newsletter_rejects_invalid_wildcard_senders(client: TestClient):
+    """Bare *, wildcard domains, whitespace, extra @, and invalid domains are rejected."""
+    invalid_patterns = [
+        "*",
+        "*@*",
+        "*@",
+        "@example.com",
+        "news-*@*.example.com",
+        "news-*@invalid",
+        "news *@example.com",
+        " *@example.com",
+        "*@example.com ",
+        "a@b*@example.com",
+        "news-*@not a domain",
+    ]
+    for pattern in invalid_patterns:
+        response = client.post(
+            "/newsletters",
+            json={"name": "Bad Wildcard", "sender_emails": [pattern]},
+        )
+        assert response.status_code == 422, f"Expected 422 for {pattern!r}"
+        assert (
+            "value is not a valid email address" in response.json()["detail"][0]["msg"]
+        )

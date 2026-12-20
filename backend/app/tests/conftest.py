@@ -24,7 +24,7 @@ def setup_and_teardown_db():
     every test.
     """
     from app.core.auth import clear_auth_credentials_cache
-    from app.crud.entries import _latest_timestamp_cache
+    from app.crud.entries import _latest_timestamp_cache, bump_metadata_version
     from app.crud.feed_cache import _feed_gzip_cache, _feed_memory_cache
     from app.crud.newsletters import clear_identity_cache
     from app.crud.settings import clear_master_feed_token_cache
@@ -36,6 +36,7 @@ def setup_and_teardown_db():
         clear_identity_cache()
         clear_auth_credentials_cache()
         clear_master_feed_token_cache()
+        bump_metadata_version()
 
     _clear_caches()
 

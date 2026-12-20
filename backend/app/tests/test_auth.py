@@ -3,8 +3,9 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
+from starlette.requests import Request
 
-from app.core.auth import clear_auth_credentials_cache
+from app.core.auth import clear_auth_credentials_cache, get_client_ip
 from app.core.encryption import encrypt_string
 from app.crud.settings import create_or_update_settings
 from app.schemas.settings import SettingsCreate
@@ -381,3 +382,100 @@ def test_encrypt_string_fails_closed_in_production_without_secret_key():
         mock_settings.secret_key = ""
         with pytest.raises(ValueError):
             encrypt_string("super-secret-imap-password")
+
+
+def _make_request(
+    client_host: str | None, headers: dict[str, str] | None = None
+) -> Request:
+    raw_headers = [
+        (k.lower().encode("latin-1"), v.encode("latin-1"))
+        for k, v in (headers or {}).items()
+    ]
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/auth/login",
+        "headers": raw_headers,
+        "client": (client_host, 12345) if client_host is not None else None,
+    }
+    return Request(scope)
+
+
+def test_get_client_ip_trusts_proxy_headers_from_loopback_and_private():
+    """Loopback and private peers may supply CF-Connecting-IP or X-Forwarded-For."""
+    # CF-Connecting-IP wins over X-Forwarded-For from loopback IPv4.
+    req = _make_request(
+        "127.0.0.1",
+        {
+            "CF-Connecting-IP": " 203.0.113.10 , 198.51.100.1 ",
+            "X-Forwarded-For": "198.51.100.2, 10.0.0.1",
+        },
+    )
+    assert get_client_ip(req) == "203.0.113.10"
+
+    # Loopback IPv6 falls back to first trimmed X-Forwarded-For entry.
+    req = _make_request("::1", {"X-Forwarded-For": " 203.0.113.20 , 10.0.0.1"})
+    assert get_client_ip(req) == "203.0.113.20"
+
+    # Private Docker/RFC1918 proxy hops are trusted.
+    for proxy_ip in ("10.0.0.2", "172.18.0.5", "192.168.1.1"):
+        req = _make_request(proxy_ip, {"CF-Connecting-IP": "203.0.113.30"})
+        assert get_client_ip(req) == "203.0.113.30"
+
+    # Blank CF-Connecting-IP falls back to X-Forwarded-For, then peer host.
+    req = _make_request(
+        "172.18.0.5", {"CF-Connecting-IP": "   ", "X-Forwarded-For": "203.0.113.40"}
+    )
+    assert get_client_ip(req) == "203.0.113.40"
+
+    req = _make_request("172.18.0.5", {"CF-Connecting-IP": " , 203.0.113.50"})
+    assert get_client_ip(req) == "172.18.0.5"
+
+    assert get_client_ip(_make_request(None)) == "unknown"
+
+
+def test_get_client_ip_ignores_spoofed_headers_from_untrusted_peers():
+    """Public IPs and unparseable hosts ignore forwarded IP headers."""
+    spoofed = {
+        "CF-Connecting-IP": "203.0.113.99",
+        "X-Forwarded-For": "198.51.100.99",
+    }
+    for peer in ("93.184.216.34", "8.8.8.8", "testclient"):
+        assert get_client_ip(_make_request(peer, spoofed)) == peer
+
+
+def test_login_rate_limit_ignores_spoofed_headers_from_testclient(
+    client: TestClient, db_session: Session
+):
+    """Untrusted clients cannot evade login rate limiting by rotating proxy headers."""
+    create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="test.com",
+            imap_username="test",
+            imap_password="password",
+            auth_username="admin",
+            auth_password="password",
+        ),
+    )
+
+    for attempt in range(10):
+        res = client.post(
+            "/auth/login",
+            data={"username": "admin", "password": "wrong"},
+            headers={
+                "CF-Connecting-IP": f"203.0.113.{attempt}",
+                "X-Forwarded-For": f"198.51.100.{attempt}",
+            },
+        )
+        assert res.status_code == 401
+
+    blocked = client.post(
+        "/auth/login",
+        data={"username": "admin", "password": "password"},
+        headers={
+            "CF-Connecting-IP": "203.0.113.200",
+            "X-Forwarded-For": "198.51.100.200",
+        },
+    )
+    assert blocked.status_code == 429

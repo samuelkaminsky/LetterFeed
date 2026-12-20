@@ -20,3 +20,4 @@ class Settings(Base):
     auth_username = Column(String, nullable=True)
     auth_password_hash = Column(String, nullable=True)
     master_feed_token = Column(String, nullable=True)
+    metadata_version = Column(String, nullable=True)

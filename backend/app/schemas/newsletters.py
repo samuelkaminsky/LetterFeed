@@ -1,16 +1,59 @@
+import re
+from datetime import datetime
 from typing import Annotated
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
 
 from app.core.slug import sanitize_slug
 
+_EMAIL_ADAPTER: TypeAdapter[EmailStr] = TypeAdapter(EmailStr)
+_INVALID_EMAIL_MSG = "value is not a valid email address"
+_TAG_PATTERN = re.compile(r"^[a-z0-9 _-]+$")
+_MAX_TAGS = 20
+_MAX_TAG_LENGTH = 40
 
-def _normalize_sender_emails(emails: list[EmailStr]) -> list[EmailStr]:
+
+def _validate_sender_email(value: str) -> str:
+    """Validate and normalize an exact email address or local-part wildcard pattern."""
+    if not isinstance(value, str) or not value or any(ch.isspace() for ch in value):
+        raise ValueError(_INVALID_EMAIL_MSG)
+    if "*" in value:
+        parts = value.split("@")
+        if len(parts) != 2:
+            raise ValueError(_INVALID_EMAIL_MSG)
+        local_part, domain = parts
+        if not local_part or not domain or "*" in domain:
+            raise ValueError(_INVALID_EMAIL_MSG)
+        try:
+            _EMAIL_ADAPTER.validate_python(f"placeholder@{domain}")
+        except ValidationError as exc:
+            raise ValueError(_INVALID_EMAIL_MSG) from exc
+        return value.lower()
+    try:
+        validated = _EMAIL_ADAPTER.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(_INVALID_EMAIL_MSG) from exc
+    return str(validated).lower()
+
+
+SenderEmail = Annotated[str, AfterValidator(_validate_sender_email)]
+
+
+def _normalize_sender_emails(emails: list[SenderEmail]) -> list[str]:
     """Lowercase and deduplicate sender email addresses while preserving order."""
     seen: set[str] = set()
-    normalized: list[EmailStr] = []
+    normalized: list[str] = []
     for raw_email in emails:
-        lowered = str(raw_email).strip().lower()
+        lowered = raw_email.lower()
         if lowered not in seen:
             seen.add(lowered)
             normalized.append(lowered)
@@ -18,14 +61,14 @@ def _normalize_sender_emails(emails: list[EmailStr]) -> list[EmailStr]:
 
 
 NormalizedSenderEmails = Annotated[
-    list[EmailStr], AfterValidator(_normalize_sender_emails)
+    list[SenderEmail], AfterValidator(_normalize_sender_emails)
 ]
 
 
 class SenderBase(BaseModel):
     """Base schema for a sender."""
 
-    email: EmailStr
+    email: SenderEmail
 
 
 class Sender(SenderBase):
@@ -46,6 +89,9 @@ class NewsletterBase(BaseModel):
     move_to_folder: str | None = None
     is_active: bool = True
     extract_content: bool = False
+    tags: list[str] = Field(default_factory=list)
+    subject_filter: str | None = None
+    list_id_filter: str | None = None
 
     @field_validator("slug")
     @classmethod
@@ -55,6 +101,49 @@ class NewsletterBase(BaseModel):
         if sanitized == "all":
             raise ValueError("Slug 'all' is reserved")
         return sanitized
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def normalize_tags(cls, v: object) -> list[str]:
+        """Normalize tags from None, a comma-separated string, or a list of strings."""
+        if v is None:
+            return []
+        if isinstance(v, str):
+            raw_items: list[object] = list(v.split(","))
+        elif isinstance(v, list):
+            raw_items = v
+        else:
+            raise ValueError("Tags must be a list of strings or comma-separated string")
+
+        seen: set[str] = set()
+        normalized: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, str):
+                raise ValueError("Each tag must be a string")
+            tag = item.strip().lower()
+            if not tag:
+                continue
+            if len(tag) > _MAX_TAG_LENGTH:
+                raise ValueError(f"Tag must be at most {_MAX_TAG_LENGTH} characters")
+            if not _TAG_PATTERN.match(tag):
+                raise ValueError(
+                    f"Invalid tag '{tag}': only letters, numbers, spaces, underscores, and hyphens are allowed"
+                )
+            if tag not in seen:
+                seen.add(tag)
+                normalized.append(tag)
+        if len(normalized) > _MAX_TAGS:
+            raise ValueError(f"At most {_MAX_TAGS} tags are allowed")
+        return normalized
+
+    @field_validator("subject_filter", "list_id_filter")
+    @classmethod
+    def normalize_optional_filter(cls, v: str | None) -> str | None:
+        """Trim optional filter strings and normalize blank values to None."""
+        if v is None:
+            return None
+        stripped = v.strip()
+        return stripped or None
 
 
 class NewsletterCreate(NewsletterBase):
@@ -73,7 +162,28 @@ class Newsletter(NewsletterBase):
     """Schema for retrieving a newsletter with its ID, active status, senders, and entries count."""
 
     id: str
-    senders: list[Sender] = []
+    senders: list[Sender] = Field(default_factory=list)
     entries_count: int
+    last_received_at: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class PreviewExtractRequest(BaseModel):
+    """Request body for previewing HTML sanitization and readability extraction."""
+
+    html: str
+
+
+class PreviewExtractResponse(BaseModel):
+    """Response body containing sanitized raw HTML and extracted HTML."""
+
+    raw_sanitized: str
+    extracted: str
+
+
+class DeleteEntryResponse(BaseModel):
+    """Response body confirming deletion of a newsletter entry."""
+
+    deleted: bool
+    id: str
