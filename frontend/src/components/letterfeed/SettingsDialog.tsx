@@ -18,10 +18,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { Loader2, CheckCircle, XCircle } from "lucide-react"
+import { Loader2, CheckCircle, XCircle, Download } from "lucide-react"
 import {
   Settings as AppSettings,
   SettingsCreate,
+  getBackupDownloadUrl,
   updateSettings,
   testImapConnection,
 } from "@/lib/api"
@@ -367,6 +368,22 @@ export function SettingsDialog({
                   disabled={isSaving || settings.locked_fields.includes("auth_password")}
                 />
               </div>
+            </div>
+          </div>
+
+          {/* Backup */}
+          <div className="space-y-2 md:col-span-2 border-t pt-4">
+            <h3 className="text-lg font-medium">Backup</h3>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <p className="text-sm text-muted-foreground">
+                Download a consistent SQLite snapshot of your newsletters, entries, and settings.
+              </p>
+              <Button asChild variant="outline" size="sm" className="shrink-0 self-start sm:self-auto">
+                <a href={getBackupDownloadUrl()} download>
+                  <Download className="w-4 h-4 mr-2" />
+                  Download Database Backup
+                </a>
+              </Button>
             </div>
           </div>
         </div>

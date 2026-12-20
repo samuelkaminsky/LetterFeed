@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useEffect, useRef } from "react"
+import { toast } from "sonner"
 
 import withAuth from "@/components/withAuth"
 import { useAuth } from "@/hooks/useAuth"
@@ -8,23 +9,41 @@ import {
   getNewsletters,
   getSettings,
   getImapFolders,
-  Newsletter,
-  Settings as AppSettings,
+  getSyncStatus,
+  updateNewsletter,
+  type Newsletter,
+  type Settings as AppSettings,
+  type SyncStatus,
 } from "@/lib/api"
+import { isToastedError } from "@/lib/utils"
 import { LoadingSpinner } from "@/components/letterfeed/LoadingSpinner"
 import { Header } from "@/components/letterfeed/Header"
+import { SyncStatusBar } from "@/components/letterfeed/SyncStatusBar"
 import { NewsletterList } from "@/components/letterfeed/NewsletterList"
 import { EmptyState } from "@/components/letterfeed/EmptyState"
 import { MasterFeedCard } from "@/components/letterfeed/MasterFeedCard"
 import { NewsletterDialog } from "@/components/letterfeed/NewsletterDialog"
 import { SettingsDialog } from "@/components/letterfeed/SettingsDialog"
+import { EntriesDialog } from "@/components/letterfeed/EntriesDialog"
+
+async function safeFetchSyncStatus(): Promise<SyncStatus | null> {
+  if (typeof getSyncStatus !== "function") {
+    return null
+  }
+  try {
+    return await getSyncStatus()
+  } catch {
+    return null
+  }
+}
 
 async function loadDashboardData() {
-  const [newsletters, settings] = await Promise.all([
+  const [newsletters, settings, syncStatus] = await Promise.all([
     getNewsletters(),
     getSettings(),
+    safeFetchSyncStatus(),
   ])
-  return { newsletters, settings }
+  return { newsletters, settings, syncStatus }
 }
 
 function LetterFeedApp() {
@@ -32,11 +51,13 @@ function LetterFeedApp() {
   const [newsletters, setNewsletters] = useState<Newsletter[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null)
   const [folderOptions, setFolderOptions] = useState<string[]>([])
 
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [editingNewsletter, setEditingNewsletter] = useState<Newsletter | null>(null)
+  const [entriesNewsletter, setEntriesNewsletter] = useState<Newsletter | null>(null)
 
   const foldersLoadedRef = useRef(false)
   const foldersInFlightRef = useRef<Promise<void> | null>(null)
@@ -46,6 +67,7 @@ function LetterFeedApp() {
       .then((data) => {
         setNewsletters(data.newsletters)
         setSettings(data.settings)
+        setSyncStatus(data.syncStatus)
       })
       .catch((error) => {
         console.error("Failed to fetch data:", error)
@@ -86,6 +108,7 @@ function LetterFeedApp() {
         if (!active) return
         setNewsletters(data.newsletters)
         setSettings(data.settings)
+        setSyncStatus(data.syncStatus)
       })
       .catch((error) => {
         console.error("Failed to fetch data:", error)
@@ -121,6 +144,37 @@ function LetterFeedApp() {
     }
   }
 
+  const closeEntriesDialog = (open: boolean) => {
+    if (!open) {
+      setEntriesNewsletter(null)
+    }
+  }
+
+  const handleToggleActive = async (newsletter: Newsletter) => {
+    const nextActive = !newsletter.is_active
+    try {
+      await updateNewsletter(newsletter.id, {
+        name: newsletter.name,
+        slug: newsletter.slug,
+        is_active: nextActive,
+        sender_emails: newsletter.senders.map((sender) => sender.email),
+        search_folder: newsletter.search_folder ?? null,
+        move_to_folder: newsletter.move_to_folder ?? null,
+        extract_content: newsletter.extract_content,
+        tags: newsletter.tags ?? [],
+        subject_filter: newsletter.subject_filter ?? null,
+        list_id_filter: newsletter.list_id_filter ?? null,
+      })
+      toast.success(`${nextActive ? "Resumed" : "Paused"} ${newsletter.name}.`)
+      void fetchData()
+    } catch (error) {
+      console.error("Failed to toggle newsletter status:", error)
+      if (!isToastedError(error)) {
+        toast.error(error instanceof Error ? error.message : "Failed to update newsletter.")
+      }
+    }
+  }
+
   if (isLoading) {
     return <LoadingSpinner />
   }
@@ -132,15 +186,28 @@ function LetterFeedApp() {
           onOpenAddNewsletter={openAddDialog}
           onOpenSettings={openSettingsDialog}
           onProcessSuccess={fetchData}
+          onSyncStatusChange={setSyncStatus}
         />
 
-        {newsletters.length > 0 && <MasterFeedCard masterFeedToken={settings?.master_feed_token} newsletters={newsletters} />}
+        <SyncStatusBar status={syncStatus} />
+
+        {newsletters.length > 0 && (
+          <MasterFeedCard
+            masterFeedToken={settings?.master_feed_token}
+            newsletters={newsletters}
+            isAuthEnabled={isAuthEnabled}
+            onTokenRotated={fetchData}
+          />
+        )}
 
         {newsletters.length > 0 ? (
           <NewsletterList
             newsletters={newsletters}
             onEditNewsletter={openEditDialog}
+            onToggleActive={handleToggleActive}
+            onViewEntries={setEntriesNewsletter}
             isAuthEnabled={isAuthEnabled}
+            masterFeedToken={settings?.master_feed_token}
           />
         ) : (
           <EmptyState onAddNewsletter={openAddDialog} />
@@ -164,6 +231,13 @@ function LetterFeedApp() {
             setEditingNewsletter(null)
             fetchData()
           }}
+        />
+
+        <EntriesDialog
+          newsletter={entriesNewsletter}
+          isOpen={!!entriesNewsletter}
+          onOpenChange={closeEntriesDialog}
+          onEntryDeleted={fetchData}
         />
 
         {settings && (

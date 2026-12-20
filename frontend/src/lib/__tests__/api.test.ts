@@ -4,12 +4,22 @@ import {
   createNewsletter,
   updateNewsletter,
   deleteNewsletter,
+  rotateNewsletterId,
+  getNewsletterEntries,
+  deleteNewsletterEntry,
+  previewExtractHtml,
   getSettings,
   updateSettings,
   getImapFolders,
   testImapConnection,
   processEmails,
+  getSyncStatus,
+  rotateMasterFeedToken,
+  getBackupDownloadUrl,
   getFeedUrl,
+  getMasterFeedUrl,
+  getTagFeedUrl,
+  setUnauthorizedHandler,
   login,
   logout,
   verifyAuth,
@@ -410,6 +420,163 @@ describe("API Functions", () => {
       const expectedUrl = `${API_BASE_URL}/feeds/123`
       expect(getFeedUrl(newsletter)).toBe(expectedUrl)
       expect(getFeedUrl(newsletter, false)).toBe(expectedUrl)
+    })
+
+    it("appends format query param only when format is not atom", () => {
+      const newsletter: Newsletter = {
+        id: "123",
+        slug: "my-newsletter",
+        name: "Test",
+        is_active: true,
+        senders: [],
+        entries_count: 0,
+        extract_content: false,
+      }
+      expect(getFeedUrl(newsletter, true, "atom")).toBe(`${API_BASE_URL}/feeds/123`)
+      expect(getFeedUrl(newsletter, true, "rss")).toBe(`${API_BASE_URL}/feeds/123?format=rss`)
+      expect(getFeedUrl(newsletter, false, "json")).toBe(`${API_BASE_URL}/feeds/my-newsletter?format=json`)
+    })
+  })
+
+  describe("getMasterFeedUrl and getTagFeedUrl", () => {
+    it("formats master feed URLs with optional token and format", () => {
+      expect(getMasterFeedUrl()).toBe(`${API_BASE_URL}/feeds/all`)
+      expect(getMasterFeedUrl("tok-1")).toBe(`${API_BASE_URL}/feeds/all?token=tok-1`)
+      expect(getMasterFeedUrl(null, "rss")).toBe(`${API_BASE_URL}/feeds/all?format=rss`)
+      expect(getMasterFeedUrl("tok-1", "json")).toBe(`${API_BASE_URL}/feeds/all?token=tok-1&format=json`)
+    })
+
+    it("formats tag feed URLs with encoded tag, optional token, and format", () => {
+      expect(getTagFeedUrl("ai news")).toBe(`${API_BASE_URL}/feeds/tag/ai%20news`)
+      expect(getTagFeedUrl("tech", "tok-1")).toBe(`${API_BASE_URL}/feeds/tag/tech?token=tok-1`)
+      expect(getTagFeedUrl("tech", "tok-1", "rss")).toBe(`${API_BASE_URL}/feeds/tag/tech?token=tok-1&format=rss`)
+      expect(getTagFeedUrl("tech", null, "json")).toBe(`${API_BASE_URL}/feeds/tag/tech?format=json`)
+    })
+  })
+
+  describe("new Wave 2 API helpers", () => {
+    it("fetches sync status", async () => {
+      const status = {
+        is_running: false,
+        last_run_at: "2026-12-18T12:00:00Z",
+        last_success_at: "2026-12-18T12:00:00Z",
+        last_status: "success" as const,
+        last_error: null,
+        last_emails_processed: 4,
+        next_run_at: null,
+      }
+      mockFetch(status)
+
+      await expect(getSyncStatus()).resolves.toEqual(status)
+      expect(fetch).toHaveBeenCalledWith(`${API_BASE_URL}/imap/status`, {
+        credentials: "same-origin",
+      })
+    })
+
+    it("rotates master feed token", async () => {
+      mockFetch({ master_feed_token: "new-token" })
+
+      await expect(rotateMasterFeedToken()).resolves.toEqual({ master_feed_token: "new-token" })
+      expect(fetch).toHaveBeenCalledWith(`${API_BASE_URL}/imap/master-feed-token/rotate`, {
+        method: "POST",
+        credentials: "same-origin",
+      })
+    })
+
+    it("rotates newsletter ID", async () => {
+      const updated = {
+        id: "new-id",
+        name: "Test",
+        slug: null,
+        is_active: true,
+        extract_content: false,
+        senders: [],
+        entries_count: 0,
+      }
+      mockFetch(updated)
+
+      await expect(rotateNewsletterId("old-id")).resolves.toEqual(updated)
+      expect(fetch).toHaveBeenCalledWith(`${API_BASE_URL}/newsletters/old-id/rotate-id`, {
+        method: "POST",
+        credentials: "same-origin",
+      })
+    })
+
+    it("fetches and deletes newsletter entries", async () => {
+      mockFetch([])
+      await getNewsletterEntries("nl-1", 20, 10)
+      expect(fetch).toHaveBeenCalledWith(`${API_BASE_URL}/newsletters/nl-1/entries?skip=20&limit=10`, {
+        credentials: "same-origin",
+      })
+
+      mockFetch({ deleted: true, id: "e-1" })
+      await expect(deleteNewsletterEntry("nl-1", "e-1")).resolves.toEqual({ deleted: true, id: "e-1" })
+      expect(fetch).toHaveBeenCalledWith(`${API_BASE_URL}/newsletters/nl-1/entries/e-1`, {
+        method: "DELETE",
+        credentials: "same-origin",
+      })
+    })
+
+    it("calls previewExtractHtml and returns backup download URL", async () => {
+      const response = { raw_sanitized: "<p>raw</p>", extracted: "<p>clean</p>" }
+      mockFetch(response)
+
+      await expect(previewExtractHtml("<div>raw</div>")).resolves.toEqual(response)
+      expect(fetch).toHaveBeenCalledWith(`${API_BASE_URL}/newsletters/preview-extract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ html: "<div>raw</div>" }),
+        credentials: "same-origin",
+      })
+      expect(getBackupDownloadUrl()).toBe(`${API_BASE_URL}/imap/backup`)
+    })
+  })
+
+  describe("unauthorized 401 handler", () => {
+    afterEach(() => {
+      setUnauthorizedHandler(null)
+    })
+
+    it("invokes handler once on repeated 401s for protected endpoints and skips auth-exempt URLs", async () => {
+      const handler = jest.fn()
+      setUnauthorizedHandler(handler)
+
+      mockFetchError({ detail: "Unauthorized" }, "Unauthorized", 401)
+      await expect(getNewsletters()).rejects.toThrow("Unauthorized")
+      expect(handler).toHaveBeenCalledTimes(1)
+      expect(toast.error).toHaveBeenCalledTimes(1)
+
+      // Duplicate 401 should not trigger another redirect or toast
+      mockFetchError({ detail: "Unauthorized" }, "Unauthorized", 401)
+      await expect(getSettings()).rejects.toThrow("Unauthorized")
+      expect(handler).toHaveBeenCalledTimes(1)
+      expect(toast.error).toHaveBeenCalledTimes(1)
+
+      // Exempt auth endpoints should never invoke the handler
+      setUnauthorizedHandler(handler)
+      mockFetchError({ detail: "Bad creds" }, "Unauthorized", 401)
+      await expect(login("u", "p")).rejects.toThrow("Bad creds")
+      expect(handler).toHaveBeenCalledTimes(1)
+
+      mockFetchError({ detail: "No session" }, "Unauthorized", 401)
+      await expect(getAuthStatus()).rejects.toThrow("No session")
+      expect(handler).toHaveBeenCalledTimes(1)
+    })
+
+    it("resets deduplication after successful login", async () => {
+      const handler = jest.fn()
+      setUnauthorizedHandler(handler)
+
+      mockFetchError({ detail: "Expired" }, "Unauthorized", 401)
+      await expect(getNewsletters()).rejects.toThrow("Expired")
+      expect(handler).toHaveBeenCalledTimes(1)
+
+      mockFetch({ access_token: "fresh" })
+      await login("user", "pass")
+
+      mockFetchError({ detail: "Expired again" }, "Unauthorized", 401)
+      await expect(getNewsletters()).rejects.toThrow("Expired again")
+      expect(handler).toHaveBeenCalledTimes(2)
     })
   })
 })
