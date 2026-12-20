@@ -35,6 +35,7 @@ class Entry(Base):
         nullable=True,
     )
     message_id: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
 
     newsletter: Mapped["Newsletter"] = relationship(
         "Newsletter", back_populates="entries"

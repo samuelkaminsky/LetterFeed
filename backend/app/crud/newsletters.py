@@ -191,6 +191,8 @@ def create_newsletter(db: Session, newsletter: NewsletterCreate) -> Newsletter |
             tags=serialize_tags(newsletter.tags),
             subject_filter=newsletter.subject_filter,
             list_id_filter=newsletter.list_id_filter,
+            mark_as_read=newsletter.mark_as_read,
+            keep_in_folder=newsletter.keep_in_folder,
         )
         db.add(db_newsletter)
         db.flush()
@@ -305,6 +307,8 @@ def rotate_newsletter_id(db: Session, newsletter_id: str) -> Newsletter | None:
         "tags": old_nl.tags,
         "subject_filter": old_nl.subject_filter,
         "list_id_filter": old_nl.list_id_filter,
+        "mark_as_read": old_nl.mark_as_read,
+        "keep_in_folder": old_nl.keep_in_folder,
     }
     # Detach before bulk-repointing children so ORM cascade never deletes moved rows.
     db.expunge(old_nl)

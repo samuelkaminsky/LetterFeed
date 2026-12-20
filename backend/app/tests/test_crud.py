@@ -820,7 +820,7 @@ def test_delete_entry_and_purge_sqlite_maintenance(db_session: Session, monkeypa
     db_session.refresh(db_settings)
     assert db_settings.metadata_version != v2
     assert any("PRAGMA optimize" in sql for sql in executed_sql)
-    assert any("PRAGMA wal_checkpoint(PASSIVE)" in sql for sql in executed_sql)
+    assert any("PRAGMA wal_checkpoint(TRUNCATE)" in sql for sql in executed_sql)
 
 
 def test_get_settings_backfills_missing_metadata_version(db_session: Session):

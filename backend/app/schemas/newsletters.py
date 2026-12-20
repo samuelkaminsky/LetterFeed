@@ -93,6 +93,8 @@ class NewsletterBase(BaseModel):
     tags: list[str] = Field(default_factory=list)
     subject_filter: str | None = None
     list_id_filter: str | None = None
+    mark_as_read: bool | None = None
+    keep_in_folder: bool = False
 
     @field_validator("slug")
     @classmethod
@@ -102,6 +104,14 @@ class NewsletterBase(BaseModel):
         if sanitized == "all":
             raise ValueError("Slug 'all' is reserved")
         return sanitized
+
+    @field_validator("keep_in_folder", mode="before")
+    @classmethod
+    def normalize_keep_in_folder(cls, v: object) -> object:
+        """Normalize legacy NULL keep_in_folder values to False."""
+        if v is None:
+            return False
+        return v
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -213,3 +223,46 @@ class DeleteEntryResponse(BaseModel):
 
     deleted: bool
     id: str
+
+
+class NewsletterConfigItem(NewsletterCreate):
+    """Serializable newsletter configuration item for export and import."""
+
+
+class NewsletterExportPayload(BaseModel):
+    """Payload containing exported newsletter configurations."""
+
+    version: int = 1
+    exported_at: datetime
+    newsletters: list[NewsletterConfigItem]
+
+    @field_serializer("exported_at", when_used="json")
+    def serialize_exported_at(self, value: datetime) -> str:
+        """Serialize exported_at as a UTC ISO-8601 string in JSON output."""
+        utc_dt = (
+            value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        )
+        return utc_dt.isoformat()
+
+
+class NewsletterImportRequest(BaseModel):
+    """Request body for importing newsletter configurations."""
+
+    newsletters: list[NewsletterConfigItem] = Field(..., max_length=200)
+    skip_existing: bool = True
+
+
+class NewsletterImportResponse(BaseModel):
+    """Response body summarizing a newsletter configuration import."""
+
+    created: int
+    skipped: int
+    errors: list[str]
+
+
+class ReextractResponse(BaseModel):
+    """Response body summarizing a newsletter entry re-extraction run."""
+
+    processed: int
+    updated: int
+    failed: int
