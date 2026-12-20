@@ -60,7 +60,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
     if scheduler.running:
         logger.info("Shutting down scheduler...")
-        scheduler.shutdown()
+        scheduler.shutdown(wait=True)
     logger.info("...Letterfeed backend shut down.")
 
 

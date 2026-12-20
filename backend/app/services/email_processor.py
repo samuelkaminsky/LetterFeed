@@ -6,6 +6,7 @@ import re
 import smtplib
 import threading
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.header import decode_header, make_header
 from email.message import EmailMessage, Message
@@ -28,6 +29,7 @@ from app.core.imap import (
 )
 from app.core.logging import get_logger
 from app.core.sanitization import (
+    extract_canonical_url,
     format_plain_text_as_html,
     sanitize_html,
     strip_control_chars,
@@ -38,11 +40,13 @@ from app.core.sync_status import (
     record_sync_success,
 )
 from app.crud.entries import (
+    bump_metadata_version,
     create_entry,
+    get_all_entries_for_newsletter,
     get_entry_by_message_id,
     get_latest_entry_timestamp_cached,
 )
-from app.crud.feed_cache import compute_feed_etag, set_cached_feed
+from app.crud.feed_cache import compute_feed_etag, delete_cached_feed, set_cached_feed
 from app.crud.newsletters import (
     create_newsletter,
     get_all_newsletters_for_processing,
@@ -51,17 +55,27 @@ from app.crud.newsletters import (
 from app.crud.settings import get_settings
 from app.models.newsletters import Newsletter
 from app.schemas.entries import EntryCreate
-from app.schemas.newsletters import BackfillResponse, NewsletterCreate
+from app.schemas.imap import DiscoveredSender, DiscoverSendersResponse
+from app.schemas.newsletters import (
+    BackfillResponse,
+    NewsletterCreate,
+    ReextractResponse,
+)
 from app.schemas.settings import Settings
 from app.services.feed_generator import generate_feed, generate_master_feed
 
 logger = get_logger(__name__)
 
 _HEADER_FETCH_SPEC = "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT DATE LIST-ID)])"
+_DISCOVER_HEADER_FETCH_SPEC = (
+    "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE LIST-ID LIST-UNSUBSCRIBE)])"
+)
+_DISCOVER_MAX_SCAN = 250
 _FULL_BODY_FETCH_SPEC = "(BODY.PEEK[])"
 _HEADER_FETCH_BATCH_SIZE = 100
 _SEQ_NUM_RE = re.compile(rb"^\s*(\d+)\b")
 _UID_RE = re.compile(rb"\bUID\s+(\d+)\b", re.IGNORECASE)
+_LIST_ID_ANGLE_RE = re.compile(r"<([^>]+)>")
 _IMAP_MONTHS = (
     "Jan",
     "Feb",
@@ -238,10 +252,14 @@ def _extract_single_fetch_payload(data: Sequence[object] | None) -> bytes | None
     return None
 
 
-def _fetch_email_headers(mail: imaplib.IMAP4, num: str | bytes) -> Message | None:
+def _fetch_email_headers(
+    mail: imaplib.IMAP4,
+    num: str | bytes,
+    fetch_spec: str = _HEADER_FETCH_SPEC,
+) -> Message | None:
     """Fetch and parse identifying headers for a single email by UID."""
     email_uid = _format_email_id(num)
-    status, data = mail.uid("FETCH", email_uid, _HEADER_FETCH_SPEC)
+    status, data = mail.uid("FETCH", email_uid, fetch_spec)
     payload = _extract_single_fetch_payload(data)
     if status != "OK" or payload is None:
         logger.warning(
@@ -252,7 +270,9 @@ def _fetch_email_headers(mail: imaplib.IMAP4, num: str | bytes) -> Message | Non
 
 
 def _fetch_email_headers_batch(
-    mail: imaplib.IMAP4, email_uids: list[bytes]
+    mail: imaplib.IMAP4,
+    email_uids: list[bytes],
+    fetch_spec: str = _HEADER_FETCH_SPEC,
 ) -> dict[bytes, Message]:
     """Fetch and parse identifying headers for a batch of emails by UID."""
     if not email_uids:
@@ -262,7 +282,7 @@ def _fetch_email_headers_batch(
     normalized_id_set = set(normalized_ids)
     sequence_set = ",".join(_format_email_id(num) for num in normalized_ids)
     try:
-        status, data = mail.uid("FETCH", sequence_set, _HEADER_FETCH_SPEC)
+        status, data = mail.uid("FETCH", sequence_set, fetch_spec)
     except (imaplib.IMAP4.abort, OSError):
         raise
     except Exception as e:
@@ -742,6 +762,7 @@ def _process_single_email_with_count(
 
             subject = _decode_header_value(msg.get("Subject") or raw_subject)
             body = _get_email_body(msg)
+            entry_url = extract_canonical_url(body, msg)
             received_at = _parse_received_at(msg.get("Date"))
 
             for newsletter in pending_newsletters:
@@ -751,6 +772,7 @@ def _process_single_email_with_count(
                     body=entry_body,
                     message_id=message_id,
                     received_at=received_at,
+                    url=entry_url,
                 )
                 new_entry = create_entry(
                     db, entry_schema, newsletter.id, sanitize=False
@@ -780,9 +802,20 @@ def _process_single_email_with_count(
             )
             return False, created_count
 
-        if settings.mark_as_read:
+        should_mark_read = any(
+            (nl.mark_as_read if nl.mark_as_read is not None else settings.mark_as_read)
+            for nl in newsletters
+        )
+        if should_mark_read:
             logger.debug(f"Marking email with uid={email_id} as read")
             mail.uid("STORE", email_id, "+FLAGS", "\\Seen")
+
+        should_keep_in_folder = any(bool(nl.keep_in_folder) for nl in newsletters)
+        if should_keep_in_folder:
+            logger.debug(
+                f"Keeping email with uid={email_id} in folder per newsletter setting."
+            )
+            return False, created_count
 
         # Resolve the final archive folder destination
         final_move_folder = move_folder or settings.move_to_folder or detected_archive
@@ -939,7 +972,8 @@ def _process_emails_locked(db: Session) -> None:
                 # If so, try to auto-detect a server Archive folder.
                 detected_archive = None
                 has_missing_move_folder = any(
-                    not (nl.move_to_folder or settings.move_to_folder)
+                    not nl.keep_in_folder
+                    and not (nl.move_to_folder or settings.move_to_folder)
                     for nl in newsletters_in_folder
                 ) or (
                     not settings.move_to_folder
@@ -1122,6 +1156,7 @@ def backfill_newsletter_emails(
 
                 subject = _decode_header_value(msg.get("Subject") or raw_subject)
                 body = _get_email_body(msg)
+                entry_url = extract_canonical_url(body, msg)
                 received_at = _parse_received_at(msg.get("Date"))
                 entry_body = _prepare_entry_body(body, newsletter, subject, sender)
                 entry_schema = EntryCreate(
@@ -1129,6 +1164,7 @@ def backfill_newsletter_emails(
                     body=entry_body,
                     message_id=message_id,
                     received_at=received_at,
+                    url=entry_url,
                 )
                 new_entry = create_entry(
                     db, entry_schema, newsletter.id, sanitize=False
@@ -1148,6 +1184,249 @@ def backfill_newsletter_emails(
         checked=checked,
         ingested=ingested,
         skipped_existing=skipped_existing,
+    )
+
+
+@dataclass
+class _SenderCandidateState:
+    """Accumulated discovery metadata for an unregistered sender."""
+
+    email: str
+    name: str = ""
+    count: int = 0
+    latest_subject: str = ""
+    latest_date: datetime | None = None
+    list_id: str | None = None
+    has_unsubscribe: bool = False
+
+
+def _extract_list_id(raw_value: str) -> str | None:
+    """Extract a clean List-Id identifier, preferring any angle-bracketed token."""
+    stripped = raw_value.strip()
+    if not stripped:
+        return None
+    match = _LIST_ID_ANGLE_RE.search(stripped)
+    extracted = (match.group(1) if match else stripped).strip()
+    return extracted or None
+
+
+def _parse_optional_date(date_str: str | None) -> datetime | None:
+    """Parse an RFC 2822 Date header into a naive UTC datetime, or return None."""
+    if not date_str or not date_str.strip():
+        return None
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(date_str.strip())
+        return (
+            parsed_dt.astimezone(UTC).replace(tzinfo=None)
+            if parsed_dt.tzinfo is not None
+            else parsed_dt
+        )
+    except Exception:
+        return None
+
+
+def _parse_sender_from_header(from_raw: str) -> tuple[str, str]:
+    """Extract decoded display name and lowercase email address from a From header."""
+    from_decoded = _decode_header_value(from_raw)
+    display_name, raw_addr = email.utils.parseaddr(from_decoded)
+    if not raw_addr:
+        raw_display, raw_addr = email.utils.parseaddr(from_raw)
+        display_name = _decode_header_value(raw_display) or display_name
+    return display_name.strip(), raw_addr.strip().lower()
+
+
+def discover_inbox_senders(
+    db: Session,
+    days: int = 30,
+    folder: str | None = None,
+    limit: int = 50,
+) -> DiscoverSendersResponse:
+    """Scan an IMAP folder read-only and return unregistered candidate senders."""
+    settings = get_settings(db, with_password=True)
+    if not _is_configured(settings):
+        raise ValueError("IMAP settings are not configured.")
+
+    all_newsletters = get_all_newsletters_for_processing(db)
+    sender_map: dict[str, list[Newsletter]] = {}
+    for nl in all_newsletters:
+        for nl_sender in nl.senders:
+            sender_map.setdefault(nl_sender.email.lower(), []).append(nl)
+
+    search_folder = (
+        folder.strip() if folder and folder.strip() else settings.search_folder
+    )
+    since_dt = datetime.now(UTC) - timedelta(days=days)
+    since_str = _format_imap_since_date(since_dt)
+
+    mail, conn_err = _connect_to_imap_detailed(settings, search_folder, readonly=True)
+    if mail is None:
+        raise RuntimeError(conn_err or f"Failed to connect to folder '{search_folder}'")
+
+    scanned_count = 0
+    aggregated: dict[str, _SenderCandidateState] = {}
+    try:
+        status, messages = mail.uid("SEARCH", f"(SINCE {since_str})")
+        if status != "OK":
+            raise RuntimeError(
+                f"Failed to search mailbox '{search_folder}' since {since_str} "
+                f"(status={status})"
+            )
+
+        ordered_uids = list(reversed(_split_uid_search_response(messages)))[
+            :_DISCOVER_MAX_SCAN
+        ]
+        for batch_start in range(0, len(ordered_uids), _HEADER_FETCH_BATCH_SIZE):
+            batch_uids = ordered_uids[
+                batch_start : batch_start + _HEADER_FETCH_BATCH_SIZE
+            ]
+            headers_by_uid = (
+                _fetch_email_headers_batch(
+                    mail, batch_uids, fetch_spec=_DISCOVER_HEADER_FETCH_SPEC
+                )
+                if len(batch_uids) > 1
+                else {}
+            )
+            for uid in batch_uids:
+                header_msg = headers_by_uid.get(_normalize_email_id(uid))
+                if header_msg is None:
+                    header_msg = _fetch_email_headers(
+                        mail, uid, fetch_spec=_DISCOVER_HEADER_FETCH_SPEC
+                    )
+                if header_msg is None:
+                    continue
+
+                scanned_count += 1
+                display_name, sender_email = _parse_sender_from_header(
+                    header_msg.get("From") or ""
+                )
+                if not sender_email:
+                    continue
+                if _match_newsletters_for_sender(sender_email, sender_map):
+                    continue
+
+                subject = _decode_header_value(header_msg.get("Subject")).strip()
+                list_id = _extract_list_id(
+                    _decode_header_value(header_msg.get("List-Id"))
+                )
+                has_unsubscribe = bool(
+                    (header_msg.get("List-Unsubscribe") or "").strip()
+                )
+                msg_date = _parse_optional_date(header_msg.get("Date"))
+
+                candidate = aggregated.setdefault(
+                    sender_email, _SenderCandidateState(email=sender_email)
+                )
+                candidate.count += 1
+
+                is_newer = False
+                if msg_date is not None and (
+                    candidate.latest_date is None or msg_date > candidate.latest_date
+                ):
+                    is_newer = True
+                elif candidate.latest_date is None and candidate.count == 1:
+                    is_newer = True
+
+                if is_newer:
+                    if msg_date is not None:
+                        candidate.latest_date = msg_date
+                    if subject:
+                        candidate.latest_subject = subject
+                elif not candidate.latest_subject and subject:
+                    candidate.latest_subject = subject
+
+                if display_name and (not candidate.name or is_newer):
+                    candidate.name = display_name
+                if list_id and not candidate.list_id:
+                    candidate.list_id = list_id
+                if has_unsubscribe:
+                    candidate.has_unsubscribe = True
+    except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError) as exc:
+        logger.error(
+            f"IMAP error during sender discovery in '{search_folder}': {exc}",
+            exc_info=True,
+        )
+        raise RuntimeError(f"IMAP sender discovery failed: {exc}") from exc
+    finally:
+        _close_imap_connection(mail)
+
+    ranked = sorted(
+        aggregated.values(),
+        key=lambda item: (
+            item.has_unsubscribe or bool(item.list_id),
+            item.count,
+            item.latest_date.replace(tzinfo=UTC).timestamp()
+            if item.latest_date is not None
+            else float("-inf"),
+        ),
+        reverse=True,
+    )[:limit]
+
+    candidates = [
+        DiscoveredSender(
+            email=item.email,
+            name=item.name,
+            count=item.count,
+            latest_subject=item.latest_subject,
+            latest_date=item.latest_date,
+            list_id=item.list_id,
+            has_unsubscribe=item.has_unsubscribe,
+        )
+        for item in ranked
+    ]
+    return DiscoverSendersResponse(
+        folder=search_folder,
+        scanned_messages=scanned_count,
+        candidates=candidates,
+    )
+
+
+def reextract_newsletter_entries(db: Session, newsletter_id: str) -> ReextractResponse:
+    """Re-run readability extraction and sanitization on all stored entries."""
+    newsletter = get_newsletter_by_identifier(db, identifier=newsletter_id)
+    if newsletter is None:
+        raise LookupError("Newsletter not found")
+
+    entries = get_all_entries_for_newsletter(db, newsletter.id)
+    processed = 0
+    updated = 0
+    failed = 0
+
+    for entry in entries:
+        processed += 1
+        if not entry.body or not entry.body.strip():
+            continue
+        try:
+            extracted = _extract_and_clean_html(entry.body)
+            new_body = extracted["body"]
+            if new_body and new_body.strip() and new_body != entry.body:
+                entry.body = new_body
+                updated += 1
+        except Exception as exc:
+            failed += 1
+            logger.warning(
+                f"Failed to re-extract entry id={entry.id} "
+                f"for newsletter_id={newsletter.id}: {exc}"
+            )
+
+    if updated > 0:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        delete_cached_feed(db, newsletter.id)
+        delete_cached_feed(db, "master")
+        if newsletter.tags:
+            for raw_tag in newsletter.tags.split(","):
+                tag = raw_tag.strip().lower()
+                if tag:
+                    delete_cached_feed(db, f"tag:{tag}")
+        bump_metadata_version(db)
+
+    return ReextractResponse(
+        processed=processed,
+        updated=updated,
+        failed=failed,
     )
 
 
