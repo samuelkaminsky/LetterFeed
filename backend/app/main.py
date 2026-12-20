@@ -11,8 +11,11 @@ from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine
 from app.core.logging import get_logger, setup_logging
 from app.core.scheduler import scheduler, start_scheduler_with_interval
+from app.core.security import CSRFProtectionMiddleware, SecurityHeadersMiddleware
+from app.core.sync_status import init_sync_status_from_db
 from app.crud.entries import init_metadata_version_from_db
 from app.crud.settings import create_initial_settings
+from app.models.sync_runs import SyncRun  # noqa: F401
 from app.routers import auth, feeds, health, imap, newsletters
 
 
@@ -51,6 +54,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     with SessionLocal() as db:
         create_initial_settings(db)
         init_metadata_version_from_db(db)
+        init_sync_status_from_db(db)
 
     start_scheduler_with_interval()
     yield
@@ -68,7 +72,9 @@ app = FastAPI(
     openapi_url=None if settings.production else "/openapi.json",
 )
 
-# CORS Middleware
+# Middleware executes in reverse registration order (last added is outermost).
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(CSRFProtectionMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
@@ -76,9 +82,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Gzip Compression Middleware
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(SecurityHeadersMiddleware)
 
 app.include_router(health.router)
 app.include_router(auth.router)
