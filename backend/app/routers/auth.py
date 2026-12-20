@@ -1,20 +1,22 @@
 import secrets
-from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
 from app.core.auth import (
+    _decode_verified_payload,
     _get_auth_credentials,
     check_login_rate_limit,
     clear_failed_logins,
     create_access_token,
     get_auth_status,
     get_client_ip,
+    get_session_duration,
     oauth2_scheme,
     protected_route,
     record_failed_login,
+    set_auth_cookie,
 )
 from app.core.config import settings
 from app.core.database import get_db
@@ -39,6 +41,7 @@ def login_for_access_token(
     request: Request,
     response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
+    remember_me: bool = Form(default=False),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Verify username and password and return an access token."""
@@ -67,10 +70,11 @@ def login_for_access_token(
 
     clear_failed_logins(client_ip)
 
-    access_token_expires = timedelta(minutes=settings.access_token_expire_minutes)
+    access_token_expires = get_session_duration(remember_me)
     try:
         access_token = create_access_token(
-            data={"sub": form_data.username}, expires_delta=access_token_expires
+            data={"sub": form_data.username, "rem": remember_me},
+            expires_delta=access_token_expires,
         )
     except ValueError as e:
         raise HTTPException(
@@ -78,18 +82,71 @@ def login_for_access_token(
             detail=str(e),
         )
 
-    # Set secure HttpOnly cookie
-    max_age_seconds = int(settings.access_token_expire_minutes * 60)
-    response.set_cookie(
-        key="authToken",
-        value=access_token,
-        httponly=True,
-        max_age=max_age_seconds,
-        expires=max_age_seconds,
-        samesite="lax",
-        secure=settings.production,
-        path="/",
-    )
+    set_auth_cookie(response, access_token, int(access_token_expires.total_seconds()))
+
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
+@router.post("/auth/refresh", response_model=Token)
+def refresh_access_token(
+    request: Request,
+    response: Response,
+    token: str | None = Depends(oauth2_scheme),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Issue a fresh access token and cookie from a valid cookie or Bearer token."""
+    auth_creds = _get_auth_credentials(db)
+    if not auth_creds.get("username") or not auth_creds.get("password_hash"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication is not configured on the server",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    effective_token = token if token is not None else request.cookies.get("authToken")
+    if effective_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not (settings.secret_key or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="SECRET_KEY is not configured on the server.",
+        )
+
+    payload = _decode_verified_payload(effective_token, auth_creds)
+    if payload is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    username = payload.get("sub")
+    if not isinstance(username, str) or not username:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    remember_me = bool(payload.get("rem", False))
+    access_token_expires = get_session_duration(remember_me)
+    try:
+        access_token = create_access_token(
+            data={"sub": username, "rem": remember_me},
+            expires_delta=access_token_expires,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(e),
+        )
+
+    set_auth_cookie(response, access_token, int(access_token_expires.total_seconds()))
 
     return {"access_token": access_token, "token_type": "bearer"}
 
