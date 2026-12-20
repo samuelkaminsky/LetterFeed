@@ -96,11 +96,18 @@ def test_connection(
             password = settings_data.imap_password
         else:
             db_settings = get_settings(db, with_password=True)
+            saved_server = (
+                (db_settings.imap_server or "").strip().lower() if db_settings else ""
+            )
+            saved_user = (
+                (db_settings.imap_username or "").strip().lower() if db_settings else ""
+            )
             if (
                 db_settings
-                and db_settings.imap_server.strip().lower() == server.strip().lower()
-                and db_settings.imap_username.strip().lower()
-                == username.strip().lower()
+                and saved_server
+                and saved_user
+                and saved_server == server.strip().lower()
+                and saved_user == username.strip().lower()
             ):
                 password = db_settings.imap_password
             else:
@@ -219,12 +226,16 @@ def download_database_backup(background_tasks: BackgroundTasks) -> FileResponse:
         logger.error(f"Failed to create SQLite backup: {exc}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to create database backup.")
     finally:
-        if dst_conn is not None:
-            dst_conn.close()
-        if src_conn is not None:
-            src_conn.close()
-        if not backup_succeeded:
-            _remove_file(temp_path)
+        try:
+            try:
+                if dst_conn is not None:
+                    dst_conn.close()
+            finally:
+                if src_conn is not None:
+                    src_conn.close()
+        finally:
+            if not backup_succeeded:
+                _remove_file(temp_path)
 
     timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     filename = f"letterfeed-backup-{timestamp}.db"

@@ -306,6 +306,30 @@ def test_imap_test_does_not_reuse_password_when_server_or_user_differs(
         " Test@Example.COM ", "secret-password"
     )
 
+    # Empty or NULL saved server/username must not 500 or reuse the stored password.
+    mock_imap.reset_mock()
+    for saved_server, saved_user in (
+        ("", ""),
+        (None, "test@example.com"),
+        ("imap.example.com", None),
+    ):
+        fake_settings = MagicMock(
+            imap_server=saved_server,
+            imap_username=saved_user,
+            imap_password="secret-password",
+        )
+        with patch("app.routers.imap.get_settings", return_value=fake_settings):
+            resp = client.post(
+                "/imap/test",
+                json={
+                    "imap_server": "" if saved_server is None else saved_server,
+                    "imap_username": "" if saved_user is None else saved_user,
+                    "imap_password": "",
+                },
+            )
+        assert resp.status_code == 400
+        mock_imap.assert_not_called()
+
 
 def test_imap_status_endpoint_and_next_run_time(client: TestClient):
     """GET /imap/status reports sync lifecycle state and next scheduled run time."""
