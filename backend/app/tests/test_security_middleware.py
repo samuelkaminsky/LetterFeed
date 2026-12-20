@@ -340,3 +340,111 @@ def test_csrf_missing_origin_and_referer_in_production():
             "93.184.216.34",
         )
         assert allowed_same_origin is True
+
+
+def test_app_middleware_security_headers_and_cors_integration(client: TestClient):
+    """Real app stamps security headers on 200/401/403/500 and CORS preflight responses."""
+    from sqlalchemy.orm import Session
+
+    from app.core.database import get_db
+    from app.crud.settings import create_or_update_settings
+    from app.schemas.settings import SettingsCreate
+
+    # 200 OK
+    health = client.get("/health")
+    assert health.status_code == 200
+    for header, value in SECURITY_HEADERS.items():
+        assert health.headers[header] == value
+
+    # CORS preflight OPTIONS (allowed even with authToken cookie and cross-site headers)
+    client.cookies.set("authToken", "session-token")
+    preflight = client.options(
+        "/imap/process",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Sec-Fetch-Site": "cross-site",
+        },
+    )
+    assert preflight.status_code == 200
+    assert (
+        preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    )
+    for header, value in SECURITY_HEADERS.items():
+        assert preflight.headers[header] == value
+
+    # 403 CSRF rejection on cookie-authenticated cross-origin POST (still carries CORS + security headers)
+    csrf_blocked = client.post(
+        "/imap/process",
+        headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+    )
+    assert csrf_blocked.status_code == 403
+    assert csrf_blocked.json() == {"detail": "CSRF validation failed"}
+    for header, value in SECURITY_HEADERS.items():
+        assert csrf_blocked.headers[header] == value
+
+    # 500 HTTPException response
+    with patch(
+        "app.routers.imap.start_background_email_processing",
+        side_effect=RuntimeError("boom"),
+    ):
+        err_500 = client.post(
+            "/imap/process",
+            headers={"Origin": "http://localhost:5173"},
+        )
+    assert err_500.status_code == 500
+    assert err_500.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    for header, value in SECURITY_HEADERS.items():
+        assert err_500.headers[header] == value
+
+    # 401 unauthorized response when auth is enabled
+    db_gen = client.app.dependency_overrides[get_db]()
+    db: Session = next(db_gen)
+    create_or_update_settings(
+        db,
+        SettingsCreate(
+            imap_server="imap.example.com",
+            imap_username="u@example.com",
+            imap_password="pw",
+            auth_username="admin",
+            auth_password="password",
+        ),
+    )
+    client.cookies.clear()
+    unauth = client.get("/imap/status")
+    assert unauth.status_code == 401
+    for header, value in SECURITY_HEADERS.items():
+        assert unauth.headers[header] == value
+
+    # Same-origin cookie-authenticated POST passes CSRF and reaches auth/handler
+    login = client.post(
+        "/auth/login", data={"username": "admin", "password": "password"}
+    )
+    assert login.status_code == 200
+    token = login.json()["access_token"]
+    client.cookies.set("authToken", token)
+    with patch("app.routers.imap.start_background_email_processing"):
+        same_origin = client.post(
+            "/imap/process",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+    assert same_origin.status_code == 202
+    for header, value in SECURITY_HEADERS.items():
+        assert same_origin.headers[header] == value
+
+    # Bearer token bypasses CSRF even with cookie and evil Origin
+    with patch("app.routers.imap.start_background_email_processing"):
+        bearer = client.post(
+            "/imap/process",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Origin": "https://evil.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+    assert bearer.status_code == 202
+    for header, value in SECURITY_HEADERS.items():
+        assert bearer.headers[header] == value

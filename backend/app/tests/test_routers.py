@@ -308,17 +308,44 @@ def test_imap_test_does_not_reuse_password_when_server_or_user_differs(
     assert diff_user.status_code == 400
     mock_imap.assert_not_called()
 
-    # Matching server and username (case-insensitive, stripped) reuses stored password.
+    # Different port with same server/username and omitted password must NOT reuse password.
+    diff_port = client.post(
+        "/imap/test",
+        json={
+            "imap_server": "imap.example.com",
+            "imap_username": "test@example.com",
+            "imap_port": 1143,
+        },
+    )
+    assert diff_port.status_code == 400
+    mock_imap.assert_not_called()
+
+    # Different STARTTLS mode with same server/username/port and omitted password must NOT reuse password.
+    diff_starttls = client.post(
+        "/imap/test",
+        json={
+            "imap_server": "imap.example.com",
+            "imap_username": "test@example.com",
+            "imap_port": 993,
+            "imap_use_starttls": True,
+        },
+    )
+    assert diff_starttls.status_code == 400
+    mock_imap.assert_not_called()
+
+    # Matching server, username, port, and STARTTLS (case-insensitive, stripped) reuses stored password.
     matching = client.post(
         "/imap/test",
         json={
             "imap_server": " IMAP.EXAMPLE.COM ",
             "imap_username": " Test@Example.COM ",
             "imap_password": "",
+            "imap_port": 993,
+            "imap_use_starttls": False,
         },
     )
     assert matching.status_code == 200
-    mock_imap.assert_called_once_with(" IMAP.EXAMPLE.COM ", timeout=15)
+    mock_imap.assert_called_once_with("IMAP.EXAMPLE.COM", port=993, timeout=15)
     mock_imap.return_value.login.assert_called_once_with(
         " Test@Example.COM ", "secret-password"
     )
@@ -334,6 +361,8 @@ def test_imap_test_does_not_reuse_password_when_server_or_user_differs(
             imap_server=saved_server,
             imap_username=saved_user,
             imap_password="secret-password",
+            imap_port=993,
+            imap_use_starttls=False,
         )
         with patch("app.routers.imap.get_settings", return_value=fake_settings):
             resp = client.post(
@@ -350,6 +379,8 @@ def test_imap_test_does_not_reuse_password_when_server_or_user_differs(
 
 def test_imap_status_endpoint_and_next_run_time(client: TestClient):
     """GET /imap/status reports sync lifecycle state and next scheduled run time."""
+    from datetime import timedelta, timezone
+
     reset_sync_status()
     try:
         with patch("app.core.scheduler.scheduler") as mock_scheduler:
@@ -365,12 +396,16 @@ def test_imap_status_endpoint_and_next_run_time(client: TestClient):
                 "last_status": "idle",
                 "last_error": None,
                 "last_emails_processed": 0,
+                "consecutive_failures": 0,
+                "recent_runs": [],
                 "next_run_at": None,
             }
 
             expected_next = datetime(2026, 12, 20, 7, 15, 0, tzinfo=UTC)
             mock_job = MagicMock()
-            mock_job.next_run_time = expected_next
+            mock_job.next_run_time = expected_next.astimezone(
+                timezone(timedelta(hours=-5))
+            )
             mock_scheduler.running = True
             mock_scheduler.get_job.return_value = None
             assert get_next_run_time() is None
@@ -382,7 +417,9 @@ def test_imap_status_endpoint_and_next_run_time(client: TestClient):
             assert running_resp["last_status"] == "running"
             assert running_resp["last_run_at"] is not None
             assert running_resp["last_error"] is None
-            assert running_resp["next_run_at"] is not None
+            assert running_resp["consecutive_failures"] == 0
+            assert running_resp["recent_runs"] == []
+            assert running_resp["next_run_at"] == "2026-12-20T07:15:00+00:00"
             assert datetime.fromisoformat(running_resp["next_run_at"]) == expected_next
 
             record_sync_success(4)
@@ -392,6 +429,10 @@ def test_imap_status_endpoint_and_next_run_time(client: TestClient):
             assert ok_resp["last_success_at"] is not None
             assert ok_resp["last_emails_processed"] == 4
             assert ok_resp["last_error"] is None
+            assert ok_resp["consecutive_failures"] == 0
+            assert len(ok_resp["recent_runs"]) == 1
+            assert ok_resp["recent_runs"][0]["status"] == "success"
+            assert ok_resp["recent_runs"][0]["emails_processed"] == 4
 
             record_sync_error("imap timeout")
             err_resp = client.get("/imap/status").json()
@@ -399,8 +440,96 @@ def test_imap_status_endpoint_and_next_run_time(client: TestClient):
             assert err_resp["last_status"] == "error"
             assert err_resp["last_error"] == "imap timeout"
             assert err_resp["last_success_at"] == ok_resp["last_success_at"]
+            assert err_resp["consecutive_failures"] == 1
+            assert len(err_resp["recent_runs"]) == 2
+            assert err_resp["recent_runs"][0]["status"] == "error"
+            assert err_resp["recent_runs"][0]["error"] == "imap timeout"
     finally:
         reset_sync_status()
+
+
+def test_imap_folders_and_test_forward_port_and_starttls(
+    client: TestClient, db_session: Session
+):
+    """POST /imap/test and GET /imap/folders forward saved port and STARTTLS settings."""
+    create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="127.0.0.1",
+            imap_username="bridge@local",
+            imap_password="secret",
+            imap_port=1143,
+            imap_use_starttls=True,
+        ),
+    )
+    with patch(
+        "app.routers.imap._test_imap_connection", return_value=(True, "ok")
+    ) as mock_test:
+        resp = client.post("/imap/test")
+    assert resp.status_code == 200
+    mock_test.assert_called_once_with(
+        server="127.0.0.1",
+        username="bridge@local",
+        password="secret",
+        port=1143,
+        use_starttls=True,
+    )
+
+    with patch("app.routers.imap.get_folders", return_value=["INBOX"]) as mock_folders:
+        folders_resp = client.get("/imap/folders")
+    assert folders_resp.status_code == 200
+    assert folders_resp.json() == ["INBOX"]
+    mock_folders.assert_called_once_with(
+        server="127.0.0.1",
+        username="bridge@local",
+        password="secret",
+        port=1143,
+        use_starttls=True,
+    )
+
+
+def test_backfill_newsletter_endpoint_maps_responses_and_errors(client: TestClient):
+    """POST /newsletters/{id}/backfill supports default body and maps domain errors."""
+    from app.schemas.newsletters import BackfillResponse
+
+    expected = BackfillResponse(checked=5, ingested=2, skipped_existing=1)
+    with patch(
+        "app.routers.newsletters.backfill_newsletter_emails", return_value=expected
+    ) as mock_backfill:
+        res_default = client.post("/newsletters/nl-1/backfill")
+    assert res_default.status_code == 200
+    assert res_default.json() == {"checked": 5, "ingested": 2, "skipped_existing": 1}
+    mock_backfill.assert_called_once()
+    assert mock_backfill.call_args.kwargs == {"days": 7, "limit": 10}
+
+    with patch(
+        "app.routers.newsletters.backfill_newsletter_emails", return_value=expected
+    ) as mock_backfill:
+        res_custom = client.post(
+            "/newsletters/nl-1/backfill", json={"days": 30, "limit": 5}
+        )
+    assert res_custom.status_code == 200
+    assert mock_backfill.call_args.kwargs == {"days": 30, "limit": 5}
+
+    with patch(
+        "app.routers.newsletters.backfill_newsletter_emails",
+        side_effect=LookupError("Newsletter not found"),
+    ):
+        assert client.post("/newsletters/missing/backfill").status_code == 404
+
+    with patch(
+        "app.routers.newsletters.backfill_newsletter_emails",
+        side_effect=ValueError("IMAP settings are not configured."),
+    ):
+        assert client.post("/newsletters/nl-1/backfill").status_code == 400
+
+    with patch(
+        "app.routers.newsletters.backfill_newsletter_emails",
+        side_effect=RuntimeError("IMAP down"),
+    ):
+        res_err = client.post("/newsletters/nl-1/backfill")
+    assert res_err.status_code == 502
+    assert res_err.json()["detail"] == "IMAP down"
 
 
 def test_imap_backup_downloads_valid_sqlite_and_cleans_temp_file(

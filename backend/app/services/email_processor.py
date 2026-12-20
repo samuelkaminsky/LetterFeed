@@ -6,10 +6,11 @@ import re
 import smtplib
 import threading
 from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.header import decode_header, make_header
 from email.message import EmailMessage, Message
 from email.parser import BytesHeaderParser
+from typing import TypeGuard
 
 from bs4 import BeautifulSoup
 from readability import Document
@@ -18,7 +19,13 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings as env_settings
 from app.core.database import SessionLocal
-from app.core.imap import parse_folder_name, quote_mailbox, send_client_id
+from app.core.imap import (
+    advertises_move,
+    open_imap_connection,
+    parse_folder_name,
+    quote_mailbox,
+    send_client_id,
+)
 from app.core.logging import get_logger
 from app.core.sanitization import (
     format_plain_text_as_html,
@@ -36,11 +43,15 @@ from app.crud.entries import (
     get_latest_entry_timestamp_cached,
 )
 from app.crud.feed_cache import compute_feed_etag, set_cached_feed
-from app.crud.newsletters import create_newsletter, get_all_newsletters_for_processing
+from app.crud.newsletters import (
+    create_newsletter,
+    get_all_newsletters_for_processing,
+    get_newsletter_by_identifier,
+)
 from app.crud.settings import get_settings
 from app.models.newsletters import Newsletter
 from app.schemas.entries import EntryCreate
-from app.schemas.newsletters import NewsletterCreate
+from app.schemas.newsletters import BackfillResponse, NewsletterCreate
 from app.schemas.settings import Settings
 from app.services.feed_generator import generate_feed, generate_master_feed
 
@@ -50,9 +61,24 @@ _HEADER_FETCH_SPEC = "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT DATE LIS
 _FULL_BODY_FETCH_SPEC = "(BODY.PEEK[])"
 _HEADER_FETCH_BATCH_SIZE = 100
 _SEQ_NUM_RE = re.compile(rb"^\s*(\d+)\b")
+_UID_RE = re.compile(rb"\bUID\s+(\d+)\b", re.IGNORECASE)
+_IMAP_MONTHS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
 
 
-def _is_configured(settings: Settings | None) -> bool:
+def _is_configured(settings: Settings | None) -> TypeGuard[Settings]:
     """Check if IMAP settings are configured."""
     if (
         not settings
@@ -65,7 +91,7 @@ def _is_configured(settings: Settings | None) -> bool:
     return True
 
 
-def _close_imap_connection(mail: imaplib.IMAP4_SSL | None) -> None:
+def _close_imap_connection(mail: imaplib.IMAP4 | None) -> None:
     """Close an IMAP connection cleanly without raising on teardown errors."""
     if mail is None:
         return
@@ -78,32 +104,51 @@ def _close_imap_connection(mail: imaplib.IMAP4_SSL | None) -> None:
             pass
 
 
-def _connect_to_imap(
-    settings: Settings, search_folder: str
-) -> imaplib.IMAP4_SSL | None:
-    """Connect to the IMAP server and select the mailbox."""
-    mail: imaplib.IMAP4_SSL | None = None
+def _connect_to_imap_detailed(
+    settings: Settings,
+    search_folder: str,
+    readonly: bool = False,
+) -> tuple[imaplib.IMAP4 | None, str | None]:
+    """Connect to the IMAP server and select the mailbox, returning any error detail."""
+    mail: imaplib.IMAP4 | None = None
     try:
-        logger.info(f"Connecting to IMAP server: {settings.imap_server}")
-        mail = imaplib.IMAP4_SSL(settings.imap_server, timeout=30)
+        logger.info(
+            f"Connecting to IMAP server: {settings.imap_server}:{settings.imap_port} "
+            f"(starttls={settings.imap_use_starttls})"
+        )
+        mail = open_imap_connection(
+            settings.imap_server,
+            port=settings.imap_port,
+            use_starttls=settings.imap_use_starttls,
+            timeout=30,
+        )
         mail.login(settings.imap_username, settings.imap_password or "")
         send_client_id(mail)
-        status, messages = mail.select(quote_mailbox(search_folder))
+        status, messages = mail.select(quote_mailbox(search_folder), readonly=readonly)
         if status != "OK":
-            logger.error(
-                f"Failed to select mailbox: {search_folder}, status: {status}, messages: {messages}"
+            error_msg = (
+                f"Failed to select mailbox '{search_folder}' "
+                f"(status={status}, messages={messages})"
             )
+            logger.error(error_msg)
             _close_imap_connection(mail)
-            return None
-        logger.info(f"Selected mailbox: {search_folder}")
-        return mail
+            return None, error_msg
+        logger.info(f"Selected mailbox: {search_folder} (readonly={readonly})")
+        return mail, None
     except Exception as e:
-        logger.error(f"Failed to connect to IMAP server: {e}", exc_info=True)
+        error_msg = f"Failed to connect to IMAP server '{settings.imap_server}': {e}"
+        logger.error(error_msg, exc_info=True)
         _close_imap_connection(mail)
-        return None
+        return None, error_msg
 
 
-def _find_archive_folder(mail: imaplib.IMAP4_SSL) -> str | None:
+def _connect_to_imap(settings: Settings, search_folder: str) -> imaplib.IMAP4 | None:
+    """Connect to the IMAP server and select the mailbox."""
+    mail, _ = _connect_to_imap_detailed(settings, search_folder)
+    return mail
+
+
+def _find_archive_folder(mail: imaplib.IMAP4) -> str | None:
     """Auto-detect an Archive folder on the IMAP server."""
     try:
         status, folders = mail.list()
@@ -151,24 +196,35 @@ def _find_archive_folder(mail: imaplib.IMAP4_SSL) -> str | None:
     return None
 
 
-def _fetch_unread_email_ids(mail: imaplib.IMAP4_SSL) -> list[bytes]:
-    """Fetch IDs of unread emails."""
-    status, messages = mail.search(None, "(UNSEEN)")
-    if status != "OK":
-        logger.error(f"Failed to search for unseen emails, status: {status}")
-        return []
+def _split_uid_search_response(messages: Sequence[object] | None) -> list[bytes]:
+    """Extract UID tokens from an IMAP UID SEARCH response payload."""
     if not messages or not messages[0]:
         return []
-    return messages[0].split()
+    first = messages[0]
+    if isinstance(first, bytes):
+        return first.split()
+    if isinstance(first, str):
+        return first.encode("ascii").split()
+    return []
+
+
+def _fetch_unread_email_ids(mail: imaplib.IMAP4) -> list[bytes]:
+    """Fetch UIDs of unread emails, raising on search failure."""
+    status, messages = mail.uid("SEARCH", "(UNSEEN)")
+    if status != "OK":
+        error_msg = f"Failed to search for unseen emails, status: {status}"
+        logger.error(error_msg)
+        raise RuntimeError(error_msg)
+    return _split_uid_search_response(messages)
 
 
 def _normalize_email_id(num: str | bytes) -> bytes:
-    """Normalize an IMAP sequence ID to ASCII bytes."""
+    """Normalize an IMAP UID to ASCII bytes."""
     return num if isinstance(num, bytes) else num.encode("ascii")
 
 
 def _format_email_id(num: str | bytes) -> str:
-    """Normalize an IMAP sequence ID to an ASCII string."""
+    """Normalize an IMAP UID to an ASCII string."""
     return num.decode("ascii", "ignore") if isinstance(num, bytes) else num
 
 
@@ -182,30 +238,31 @@ def _extract_single_fetch_payload(data: Sequence[object] | None) -> bytes | None
     return None
 
 
-def _fetch_email_headers(mail: imaplib.IMAP4_SSL, num: str | bytes) -> Message | None:
-    """Fetch and parse identifying headers for a single email."""
-    email_id = _format_email_id(num)
-    status, data = mail.fetch(email_id, _HEADER_FETCH_SPEC)
+def _fetch_email_headers(mail: imaplib.IMAP4, num: str | bytes) -> Message | None:
+    """Fetch and parse identifying headers for a single email by UID."""
+    email_uid = _format_email_id(num)
+    status, data = mail.uid("FETCH", email_uid, _HEADER_FETCH_SPEC)
     payload = _extract_single_fetch_payload(data)
     if status != "OK" or payload is None:
         logger.warning(
-            f"Failed to fetch headers for email with id={email_id} or response data is invalid"
+            f"Failed to fetch headers for email with uid={email_uid} or response data is invalid"
         )
         return None
     return BytesHeaderParser().parsebytes(payload)
 
 
 def _fetch_email_headers_batch(
-    mail: imaplib.IMAP4_SSL, email_ids: list[bytes]
+    mail: imaplib.IMAP4, email_uids: list[bytes]
 ) -> dict[bytes, Message]:
-    """Fetch and parse identifying headers for a batch of emails."""
-    if not email_ids:
+    """Fetch and parse identifying headers for a batch of emails by UID."""
+    if not email_uids:
         return {}
 
-    normalized_ids = [_normalize_email_id(num) for num in email_ids]
+    normalized_ids = [_normalize_email_id(num) for num in email_uids]
+    normalized_id_set = set(normalized_ids)
     sequence_set = ",".join(_format_email_id(num) for num in normalized_ids)
     try:
-        status, data = mail.fetch(sequence_set, _HEADER_FETCH_SPEC)
+        status, data = mail.uid("FETCH", sequence_set, _HEADER_FETCH_SPEC)
     except (imaplib.IMAP4.abort, OSError):
         raise
     except Exception as e:
@@ -222,34 +279,47 @@ def _fetch_email_headers_batch(
 
     header_parser = BytesHeaderParser()
     headers_by_id: dict[bytes, Message] = {}
-    for item in data:
+    for idx, item in enumerate(data):
         if not (
             isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes)
         ):
             continue
         meta, raw_headers = item[0], item[1]
-        seq_id: bytes | None = None
+        matched_uid: bytes | None = None
         if isinstance(meta, bytes):
-            match = _SEQ_NUM_RE.match(meta)
-            if match:
-                seq_id = match.group(1)
-        elif meta is None and len(normalized_ids) == 1:
-            seq_id = normalized_ids[0]
+            uid_match = _UID_RE.search(meta)
+            if uid_match:
+                matched_uid = uid_match.group(1)
 
-        if seq_id is not None:
-            headers_by_id[seq_id] = header_parser.parsebytes(raw_headers)
+        if matched_uid is None and idx + 1 < len(data):
+            trailing = data[idx + 1]
+            if isinstance(trailing, bytes):
+                uid_match = _UID_RE.search(trailing)
+                if uid_match:
+                    matched_uid = uid_match.group(1)
+
+        if matched_uid is None:
+            if isinstance(meta, bytes):
+                seq_match = _SEQ_NUM_RE.match(meta)
+                if seq_match and seq_match.group(1) in normalized_id_set:
+                    matched_uid = seq_match.group(1)
+            elif meta is None and len(normalized_ids) == 1:
+                matched_uid = normalized_ids[0]
+
+        if matched_uid is not None:
+            headers_by_id[matched_uid] = header_parser.parsebytes(raw_headers)
 
     return headers_by_id
 
 
-def _fetch_full_email(mail: imaplib.IMAP4_SSL, num: str | bytes) -> Message | None:
-    """Fetch and parse the full MIME message for a single email."""
-    email_id = _format_email_id(num)
-    status, data = mail.fetch(email_id, _FULL_BODY_FETCH_SPEC)
+def _fetch_full_email(mail: imaplib.IMAP4, num: str | bytes) -> Message | None:
+    """Fetch and parse the full MIME message for a single email by UID."""
+    email_uid = _format_email_id(num)
+    status, data = mail.uid("FETCH", email_uid, _FULL_BODY_FETCH_SPEC)
     payload = _extract_single_fetch_payload(data)
     if status != "OK" or payload is None:
         logger.warning(
-            f"Failed to fetch email with id={email_id} or response data is invalid"
+            f"Failed to fetch email with uid={email_uid} or response data is invalid"
         )
         return None
     return email.message_from_bytes(payload)
@@ -305,15 +375,14 @@ def _extract_and_clean_html(raw_html_content: str) -> dict[str, str]:
     return {"title": title, "body": cleaned_body}
 
 
-def _send_notification_email(
-    newsletter_name: str,
-    sender_email: str,
-    rss_feed_url: str,
+def _send_smtp_email(
+    subject: str,
+    content: str,
     imap_username: str = "",
-) -> None:
-    """Send an SMTP email notification when a new newsletter is detected."""
+) -> bool:
+    """Send a plain-text email using the configured SMTP settings."""
     if not (env_settings.smtp_server and env_settings.notification_email_to):
-        return
+        return False
 
     from_address = (
         env_settings.smtp_username or imap_username or env_settings.imap_username
@@ -322,19 +391,13 @@ def _send_notification_email(
         logger.warning(
             "Skipping notification email: no sender From address is configured."
         )
-        return
+        return False
 
     try:
         msg = EmailMessage()
-        msg["Subject"] = f"[LetterFeed] New Newsletter: {newsletter_name}"
+        msg["Subject"] = subject
         msg["From"] = from_address
         msg["To"] = env_settings.notification_email_to
-
-        content = f"""New newsletter detected!
-
-Name: {newsletter_name}
-Sender: {sender_email}
-RSS Feed: {rss_feed_url}"""
         msg.set_content(content)
 
         with smtplib.SMTP(
@@ -345,8 +408,29 @@ RSS Feed: {rss_feed_url}"""
                 server.login(env_settings.smtp_username, env_settings.smtp_password)
             server.send_message(msg)
         logger.info(f"Notification email sent to {env_settings.notification_email_to}")
+        return True
     except Exception as e:
         logger.error(f"Failed to send notification email: {e}")
+        return False
+
+
+def _send_notification_email(
+    newsletter_name: str,
+    sender_email: str,
+    rss_feed_url: str,
+    imap_username: str = "",
+) -> None:
+    """Send an SMTP email notification when a new newsletter is detected."""
+    content = f"""New newsletter detected!
+
+Name: {newsletter_name}
+Sender: {sender_email}
+RSS Feed: {rss_feed_url}"""
+    _send_smtp_email(
+        subject=f"[LetterFeed] New Newsletter: {newsletter_name}",
+        content=content,
+        imap_username=imap_username,
+    )
 
 
 class ProcessingInProgressError(Exception):
@@ -356,6 +440,54 @@ class ProcessingInProgressError(Exception):
 
 
 _processing_lock = threading.Lock()
+_failure_alert_lock = threading.Lock()
+_last_failure_alert_at: datetime | None = None
+
+
+def reset_failure_alert_state() -> None:
+    """Clear the sync failure alert cooldown timestamp."""
+    global _last_failure_alert_at
+    with _failure_alert_lock:
+        _last_failure_alert_at = None
+
+
+def _maybe_send_sync_failure_alert(
+    consecutive_failures: int,
+    error_message: str,
+    imap_username: str = "",
+) -> bool:
+    """Send a cooldown-throttled SMTP alert after repeated sync failures."""
+    global _last_failure_alert_at
+    if consecutive_failures < env_settings.sync_failure_alert_threshold:
+        return False
+
+    cooldown = timedelta(minutes=env_settings.sync_failure_alert_cooldown_minutes)
+    now = datetime.now(UTC)
+    with _failure_alert_lock:
+        if (
+            _last_failure_alert_at is not None
+            and (now - _last_failure_alert_at) < cooldown
+        ):
+            logger.debug(
+                "Suppressing sync failure alert because cooldown period has not elapsed."
+            )
+            return False
+
+    content = f"""LetterFeed email synchronization has failed {consecutive_failures} consecutive time(s).
+
+Latest error:
+{error_message}
+
+Instance: {env_settings.app_base_url}"""
+    sent = _send_smtp_email(
+        subject=f"[LetterFeed] Sync Failed ({consecutive_failures} consecutive)",
+        content=content,
+        imap_username=imap_username,
+    )
+    if sent:
+        with _failure_alert_lock:
+            _last_failure_alert_at = now
+    return sent
 
 
 def _decode_header_value(value: str | None) -> str:
@@ -387,6 +519,49 @@ def _synthetic_message_id(sender: str, date_hdr: str, raw_subject: str) -> str:
         f"{sender}|{date_hdr}|{raw_subject}".encode("utf-8", "ignore")
     ).hexdigest()
     return f"<synthetic-{digest}@letterfeed.local>"
+
+
+def _format_imap_since_date(dt: datetime) -> str:
+    """Format a datetime as a locale-independent IMAP SINCE date token."""
+    return f"{dt.day:02d}-{_IMAP_MONTHS[dt.month - 1]}-{dt.year}"
+
+
+def _parse_received_at(date_str: str | None) -> datetime | None:
+    """Parse an RFC 2822 Date header into a naive UTC datetime."""
+    if not date_str:
+        return None
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(date_str)
+        return (
+            parsed_dt.astimezone(UTC).replace(tzinfo=None)
+            if parsed_dt.tzinfo is not None
+            else parsed_dt
+        )
+    except Exception as e:
+        logger.warning(
+            f"Failed to parse email date '{date_str}': {e}. Falling back to current UTC time."
+        )
+        return datetime.now(UTC).replace(tzinfo=None)
+
+
+def _prepare_entry_body(
+    body: str,
+    newsletter: Newsletter,
+    subject: str,
+    sender: str,
+) -> str:
+    """Optionally extract main content and always sanitize newsletter HTML."""
+    if newsletter.extract_content:
+        try:
+            cleaned_data = _extract_and_clean_html(body)
+            return cleaned_data["body"]
+        except Exception as e:
+            logger.warning(
+                f"Failed to extract content from email '{subject}' from {sender} for newsletter {newsletter.name}: {e}. "
+                "Falling back to the sanitized raw body."
+            )
+            return sanitize_html(body)
+    return sanitize_html(body)
 
 
 def _match_newsletters_for_sender(
@@ -473,12 +648,13 @@ def _auto_add_newsletter(
 
 def _process_single_email_with_count(
     num: str | bytes,
-    mail: imaplib.IMAP4_SSL,
+    mail: imaplib.IMAP4,
     db: Session,
     sender_map: dict[str, list[Newsletter]],
     settings: Settings,
     detected_archive: str | None = None,
     header_msg: Message | None = None,
+    supports_move: bool = False,
 ) -> tuple[bool, int]:
     r"""Process a single email, returning (flagged \Deleted, created entry count)."""
     email_id = _format_email_id(num)
@@ -501,7 +677,7 @@ def _process_single_email_with_count(
 
         if not sender:
             logger.warning(
-                f"Email id={email_id} with Message-ID {message_id} has no sender address, skipping."
+                f"Email uid={email_id} with Message-ID {message_id} has no sender address, skipping."
             )
             return False, 0
 
@@ -538,7 +714,8 @@ def _process_single_email_with_count(
         logger.debug(f"Processing email from {sender} with subject '{raw_subject}'")
 
         # Check which newsletters still need this message before fetching the full body.
-        any_success = False
+        already_processed_count = 0
+        failed_newsletters = 0
         move_folder: str | None = None
         pending_newsletters: list[Newsletter] = []
 
@@ -551,7 +728,7 @@ def _process_single_email_with_count(
                 logger.info(
                     f"Email with Message-ID {message_id} already processed for newsletter {newsletter.name}, skipping database insertion."
                 )
-                any_success = True
+                already_processed_count += 1
             else:
                 pending_newsletters.append(newsletter)
 
@@ -565,39 +742,10 @@ def _process_single_email_with_count(
 
             subject = _decode_header_value(msg.get("Subject") or raw_subject)
             body = _get_email_body(msg)
-            date_str = msg["Date"]
-
-            received_at: datetime | None = None
-            if date_str:
-                try:
-                    parsed_dt = email.utils.parsedate_to_datetime(date_str)
-                    received_at = (
-                        parsed_dt.astimezone(UTC).replace(tzinfo=None)
-                        if parsed_dt.tzinfo is not None
-                        else parsed_dt
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to parse email date '{date_str}': {e}. Falling back to current UTC time."
-                    )
-                    received_at = datetime.now(UTC).replace(tzinfo=None)
+            received_at = _parse_received_at(msg.get("Date"))
 
             for newsletter in pending_newsletters:
-                # Prepare and sanitize entry body once before persistence
-                entry_body = body
-                if newsletter.extract_content:
-                    try:
-                        cleaned_data = _extract_and_clean_html(body)
-                        entry_body = cleaned_data["body"]
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to extract content from email '{subject}' from {sender} for newsletter {newsletter.name}: {e}. "
-                            "Falling back to the sanitized raw body."
-                        )
-                        entry_body = sanitize_html(body)
-                else:
-                    entry_body = sanitize_html(body)
-
+                entry_body = _prepare_entry_body(body, newsletter, subject, sender)
                 entry_schema = EntryCreate(
                     subject=subject,
                     body=entry_body,
@@ -612,57 +760,77 @@ def _process_single_email_with_count(
                     logger.info(
                         f"Created new entry for newsletter '{newsletter.name}' from sender {sender}"
                     )
-                    any_success = True
                     created_count += 1
                 else:
                     logger.error(
                         f"Failed to create entry for newsletter '{newsletter.name}' from sender {sender}."
                     )
+                    failed_newsletters += 1
 
-        if not any_success:
+        if failed_newsletters > 0:
             logger.error(
-                f"Email id={email_id} could not be successfully processed for any matching newsletters. Leaving it in place."
+                f"Email uid={email_id} failed to persist for {failed_newsletters} matching newsletter(s). "
+                "Leaving it unread and in place for retry."
+            )
+            return False, created_count
+
+        if created_count == 0 and already_processed_count == 0:
+            logger.error(
+                f"Email uid={email_id} could not be successfully processed for any matching newsletters. Leaving it in place."
             )
             return False, created_count
 
         if settings.mark_as_read:
-            logger.debug(f"Marking email with id={email_id} as read")
-            mail.store(email_id, "+FLAGS", "\\Seen")
+            logger.debug(f"Marking email with uid={email_id} as read")
+            mail.uid("STORE", email_id, "+FLAGS", "\\Seen")
 
         # Resolve the final archive folder destination
         final_move_folder = move_folder or settings.move_to_folder or detected_archive
         if final_move_folder:
-            logger.debug(f"Moving email with id={email_id} to {final_move_folder}")
-            copy_status, copy_response = mail.copy(
-                email_id, quote_mailbox(final_move_folder)
-            )
-            if copy_status == "OK":
-                mail.store(email_id, "+FLAGS", "\\Deleted")
-                return True, created_count
-            logger.error(
-                f"Failed to copy email id={email_id} to folder '{final_move_folder}' "
-                f"(status={copy_status}, response={copy_response}). "
-                "Leaving it in place to avoid data loss."
-            )
+            quoted_dest = quote_mailbox(final_move_folder)
+            logger.debug(f"Moving email with uid={email_id} to {final_move_folder}")
+            if supports_move:
+                imaplib.Commands.setdefault("MOVE", ("SELECTED",))
+                move_status, move_response = mail.uid("MOVE", email_id, quoted_dest)
+                if move_status == "OK":
+                    return False, created_count
+                logger.error(
+                    f"Failed to move email uid={email_id} to folder '{final_move_folder}' "
+                    f"(status={move_status}, response={move_response}). "
+                    "Leaving it in place to avoid data loss."
+                )
+            else:
+                copy_status, copy_response = mail.uid("COPY", email_id, quoted_dest)
+                if copy_status == "OK":
+                    mail.uid("STORE", email_id, "+FLAGS", "\\Deleted")
+                    return True, created_count
+                logger.error(
+                    f"Failed to copy email uid={email_id} to folder '{final_move_folder}' "
+                    f"(status={copy_status}, response={copy_response}). "
+                    "Leaving it in place to avoid data loss."
+                )
         else:
             logger.warning(
-                f"Could not archive email with id={email_id} because no move folder is configured and no Archive folder was auto-detected."
+                f"Could not archive email with uid={email_id} because no move folder is configured and no Archive folder was auto-detected."
             )
+    except (imaplib.IMAP4.abort, OSError):
+        raise
     except Exception as e:
         logger.error(
-            f"Failed to process single email id={email_id}: {e}", exc_info=True
+            f"Failed to process single email uid={email_id}: {e}", exc_info=True
         )
     return False, created_count
 
 
 def _process_single_email(
     num: str | bytes,
-    mail: imaplib.IMAP4_SSL,
+    mail: imaplib.IMAP4,
     db: Session,
     sender_map: dict[str, list[Newsletter]],
     settings: Settings,
     detected_archive: str | None = None,
     header_msg: Message | None = None,
+    supports_move: bool = False,
 ) -> bool:
     r"""Process a single email message, returning True if flagged \Deleted."""
     deleted, _ = _process_single_email_with_count(
@@ -673,6 +841,7 @@ def _process_single_email(
         settings,
         detected_archive=detected_archive,
         header_msg=header_msg,
+        supports_move=supports_move,
     )
     return deleted
 
@@ -711,11 +880,15 @@ def _process_emails_locked(db: Session) -> None:
     """Run email processing assuming the caller already holds _processing_lock."""
     record_sync_start()
     ingested_count = 0
+    imap_username = ""
     try:
         logger.info("Starting email processing...")
         settings = get_settings(db, with_password=True)
+        if settings and settings.imap_username:
+            imap_username = settings.imap_username
         if not _is_configured(settings):
-            record_sync_success(0)
+            record_sync_success(0, db=db)
+            reset_failure_alert_state()
             return
 
         all_newsletters = get_all_newsletters_for_processing(db)
@@ -740,6 +913,7 @@ def _process_emails_locked(db: Session) -> None:
         ):
             folder_groups[settings.search_folder] = []
 
+        folder_errors: list[str] = []
         for search_folder, newsletters_in_folder in folder_groups.items():
             logger.info(
                 f"Processing folder '{search_folder}' for {len(newsletters_in_folder)} newsletters."
@@ -750,14 +924,17 @@ def _process_emails_locked(db: Session) -> None:
                 for sender in nl.senders:
                     sender_map.setdefault(sender.email.lower(), []).append(nl)
 
-            mail = _connect_to_imap(settings, search_folder)
+            mail, conn_err = _connect_to_imap_detailed(settings, search_folder)
             if not mail:
+                error_detail = conn_err or "Unknown connection error."
                 logger.warning(
-                    f"Skipping folder '{search_folder}' due to connection issue."
+                    f"Skipping folder '{search_folder}' due to connection issue: {error_detail}"
                 )
+                folder_errors.append(f"Folder '{search_folder}': {error_detail}")
                 continue
 
             try:
+                supports_move = advertises_move(mail)
                 # Check if any newsletter, global setting, or auto-added sender path lacks a move folder.
                 # If so, try to auto-detect a server Archive folder.
                 detected_archive = None
@@ -803,6 +980,7 @@ def _process_emails_locked(db: Session) -> None:
                             settings,
                             detected_archive,
                             header_msg=header_msg,
+                            supports_move=supports_move,
                         )
                         ingested_count += created
                         if deleted:
@@ -817,6 +995,7 @@ def _process_emails_locked(db: Session) -> None:
                     f"Error processing emails in folder '{search_folder}': {e}",
                     exc_info=True,
                 )
+                folder_errors.append(f"Folder '{search_folder}': {e}")
             finally:
                 _close_imap_connection(mail)
 
@@ -828,11 +1007,148 @@ def _process_emails_locked(db: Session) -> None:
 
         _prewarm_feed_caches(db)
 
-        record_sync_success(ingested_count)
-        logger.info("Email processing finished successfully.")
+        if folder_errors:
+            error_msg = "; ".join(folder_errors)
+            failures = record_sync_error(
+                error_msg, db=db, emails_processed=ingested_count
+            )
+            _maybe_send_sync_failure_alert(
+                failures, error_msg, imap_username=imap_username
+            )
+            logger.warning(f"Email processing completed with errors: {error_msg}")
+        else:
+            record_sync_success(ingested_count, db=db)
+            reset_failure_alert_state()
+            logger.info("Email processing finished successfully.")
     except Exception as exc:
-        record_sync_error(str(exc))
+        failures = record_sync_error(str(exc), db=db, emails_processed=ingested_count)
+        _maybe_send_sync_failure_alert(failures, str(exc), imap_username=imap_username)
         raise
+
+
+def backfill_newsletter_emails(
+    db: Session,
+    newsletter_id: str,
+    days: int = 7,
+    limit: int = 10,
+) -> BackfillResponse:
+    """Fetch and ingest recent emails matching a newsletter in read-only mode."""
+    newsletter = get_newsletter_by_identifier(db, identifier=newsletter_id)
+    if newsletter is None:
+        raise LookupError("Newsletter not found")
+
+    settings = get_settings(db, with_password=True)
+    if not _is_configured(settings):
+        raise ValueError("IMAP settings are not configured.")
+
+    if not newsletter.senders:
+        return BackfillResponse(checked=0, ingested=0, skipped_existing=0)
+
+    sender_map: dict[str, list[Newsletter]] = {
+        sender.email.lower(): [newsletter] for sender in newsletter.senders
+    }
+    search_folder = newsletter.search_folder or settings.search_folder
+    since_dt = datetime.now(UTC) - timedelta(days=days)
+    since_str = _format_imap_since_date(since_dt)
+
+    mail, conn_err = _connect_to_imap_detailed(settings, search_folder, readonly=True)
+    if mail is None:
+        raise RuntimeError(conn_err or f"Failed to connect to folder '{search_folder}'")
+
+    checked = 0
+    ingested = 0
+    skipped_existing = 0
+    try:
+        status, messages = mail.uid("SEARCH", f"(SINCE {since_str})")
+        if status != "OK":
+            raise RuntimeError(
+                f"Failed to search mailbox '{search_folder}' since {since_str} "
+                f"(status={status})"
+            )
+
+        ordered_uids = list(reversed(_split_uid_search_response(messages)))
+        for batch_start in range(0, len(ordered_uids), _HEADER_FETCH_BATCH_SIZE):
+            if ingested >= limit:
+                break
+            batch_uids = ordered_uids[
+                batch_start : batch_start + _HEADER_FETCH_BATCH_SIZE
+            ]
+            headers_by_uid = (
+                _fetch_email_headers_batch(mail, batch_uids)
+                if len(batch_uids) > 1
+                else {}
+            )
+            for uid in batch_uids:
+                if ingested >= limit:
+                    break
+                checked += 1
+                header_msg = headers_by_uid.get(_normalize_email_id(uid))
+                if header_msg is None:
+                    header_msg = _fetch_email_headers(mail, uid)
+                if header_msg is None:
+                    continue
+
+                sender = email.utils.parseaddr(header_msg.get("From") or "")[1].lower()
+                if not sender:
+                    continue
+
+                if not _match_newsletters_for_sender(sender, sender_map):
+                    continue
+
+                decoded_subject = _decode_header_value(header_msg.get("Subject"))
+                decoded_list_id = _decode_header_value(header_msg.get("List-Id"))
+                if not (
+                    _matches_header_filter(decoded_subject, newsletter.subject_filter)
+                    and _matches_header_filter(
+                        decoded_list_id, newsletter.list_id_filter
+                    )
+                ):
+                    continue
+
+                date_hdr = (header_msg.get("Date") or "").strip()
+                raw_subject = header_msg.get("Subject") or "(No Subject)"
+                raw_message_id = (header_msg.get("Message-ID") or "").strip()
+                message_id = raw_message_id or _synthetic_message_id(
+                    sender, date_hdr, raw_subject
+                )
+
+                if get_entry_by_message_id(db, message_id, newsletter.id) is not None:
+                    skipped_existing += 1
+                    continue
+
+                msg = _fetch_full_email(mail, uid)
+                if msg is None:
+                    continue
+
+                subject = _decode_header_value(msg.get("Subject") or raw_subject)
+                body = _get_email_body(msg)
+                received_at = _parse_received_at(msg.get("Date"))
+                entry_body = _prepare_entry_body(body, newsletter, subject, sender)
+                entry_schema = EntryCreate(
+                    subject=subject,
+                    body=entry_body,
+                    message_id=message_id,
+                    received_at=received_at,
+                )
+                new_entry = create_entry(
+                    db, entry_schema, newsletter.id, sanitize=False
+                )
+                if new_entry is not None:
+                    ingested += 1
+    except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError) as exc:
+        logger.error(
+            f"IMAP error during backfill for newsletter_id={newsletter.id}: {exc}",
+            exc_info=True,
+        )
+        raise RuntimeError(f"IMAP backfill failed: {exc}") from exc
+    finally:
+        _close_imap_connection(mail)
+
+    return BackfillResponse(
+        checked=checked,
+        ingested=ingested,
+        skipped_existing=skipped_existing,
+    )
 
 
 def process_emails(db: Session) -> None:
