@@ -100,13 +100,19 @@ def _normalize_received_at(received_at: datetime | None) -> datetime:
     return received_at
 
 
+def _entry_newsletter_name(entry: Entry) -> str | None:
+    """Return the entry's newsletter name when present and non-empty."""
+    newsletter: object = getattr(entry, "newsletter", None)
+    name: object = getattr(newsletter, "name", None) if newsletter is not None else None
+    if isinstance(name, str) and name.strip():
+        return name
+    return None
+
+
 def _entry_title(entry: Entry, is_master_feed: bool) -> str:
     """Format the feed entry title, prefixing the newsletter name on master feeds."""
-    return (
-        f"[{entry.newsletter.name}] {entry.subject}"
-        if is_master_feed
-        else entry.subject
-    )
+    name = _entry_newsletter_name(entry)
+    return f"[{name}] {entry.subject}" if is_master_feed and name else entry.subject
 
 
 def _parse_newsletter_tags(raw_tags: str | None) -> list[str]:
@@ -129,15 +135,6 @@ def _entry_url(entry: Entry) -> str | None:
     raw_url: object = getattr(entry, "url", None)
     if isinstance(raw_url, str) and raw_url.startswith(("http://", "https://")):
         return raw_url
-    return None
-
-
-def _entry_newsletter_name(entry: Entry) -> str | None:
-    """Return the entry's newsletter name when present and non-empty."""
-    newsletter: object = getattr(entry, "newsletter", None)
-    name: object = getattr(newsletter, "name", None) if newsletter is not None else None
-    if isinstance(name, str) and name.strip():
-        return name
     return None
 
 

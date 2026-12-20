@@ -226,3 +226,34 @@ def test_render_feed_handles_missing_metadata_and_invalid_url():
     assert "url" not in json_item
     assert "tags" not in json_item
     assert "authors" not in json_item
+
+    master_atom = _render_feed(
+        feed_format="atom",
+        feed_id="urn:letterfeed:master",
+        title="Master",
+        feed_url="https://feeds.example.com/api/feeds/all",
+        description="All newsletters",
+        base_url="https://feeds.example.com",
+        entries=[entry],
+        is_master_feed=True,
+    )
+    atom_root = ET.fromstring(master_atom)
+    atom_ns = {"atom": "http://www.w3.org/2005/Atom"}
+    assert (
+        atom_root.findtext("atom:entry/atom:title", namespaces=atom_ns)
+        == "Empty Body Subject"
+    )
+    master_json = _render_feed(
+        feed_format="json",
+        feed_id="urn:letterfeed:master",
+        title="Master",
+        feed_url="https://feeds.example.com/api/feeds/all?format=json",
+        description="All newsletters",
+        base_url="https://feeds.example.com",
+        entries=[entry],
+        is_master_feed=True,
+    )
+    assert (
+        json.loads(master_json.decode("utf-8"))["items"][0]["title"]
+        == "Empty Body Subject"
+    )

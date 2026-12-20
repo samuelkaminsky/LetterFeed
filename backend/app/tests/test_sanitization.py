@@ -242,10 +242,16 @@ def test_sanitize_html_decomposes_hidden_preheaders_and_preserves_visible_styles
         '<div style="max-height: 0em">Hidden max-height em</div>'
         '<div style="max-height: 0rem">Hidden max-height rem</div>'
         '<div style="max-height: 0%">Hidden max-height pct</div>'
+        '<div style="max-height: 0.0px">Hidden max-height float px</div>'
         '<td style="font-size: 0">Hidden font unitless</td>'
         '<span style="font-size: 0px !important">Hidden font px</span>'
+        '<div style="font-size: 0.0px">Hidden font float px</div>'
+        '<div style="font-size: 0.0rem">Hidden font float rem</div>'
+        '<div style="font-size: 0pt">Hidden font pt</div>'
+        '<span style="opacity: .0">Hidden opacity dot zero</span>'
         '<div style="display: none"><span style="display: none">Nested hidden</span></div>'
         '<div style="opacity: 0.5">Keep opacity 0.5</div>'
+        '<div style="opacity: .05">Keep opacity .05</div>'
         '<p style="font-size: 0.9rem">Keep font 0.9rem</p>'
         '<p style="font-size: 0.875rem">Keep font 0.875rem</p>'
         '<div style="max-height: 0.5em">Keep max-height 0.5em</div>'
@@ -257,6 +263,7 @@ def test_sanitize_html_decomposes_hidden_preheaders_and_preserves_visible_styles
     assert "Hidden " not in cleaned
     assert "Nested hidden" not in cleaned
     assert "Keep opacity 0.5" in cleaned
+    assert "Keep opacity .05" in cleaned
     assert "Keep font 0.9rem" in cleaned
     assert "Keep font 0.875rem" in cleaned
     assert "Keep max-height 0.5em" in cleaned

@@ -1,6 +1,7 @@
 import html
 import re
 from collections.abc import Mapping
+from email.message import Message
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import nh3
@@ -71,9 +72,9 @@ _HIDDEN_STYLE_RE = re.compile(
     r"(?:^|;)\s*(?:"
     r"display\s*:\s*none(?:\s*!important)?(?:\s*;|$)"
     r"|visibility\s*:\s*hidden(?:\s*!important)?(?:\s*;|$)"
-    r"|opacity\s*:\s*0(?:\.0+)?(?:\s*!important)?(?:\s*;|$)"
-    r"|max-height\s*:\s*0(?:px|em|rem|%)?(?:\s*!important)?(?:\s*;|$)"
-    r"|font-size\s*:\s*0(?:px|em|rem|%)?(?:\s*!important)?(?:\s*;|$)"
+    r"|opacity\s*:\s*(?:0(?:\.0+)?|\.0+)(?:\s*!important)?(?:\s*;|$)"
+    r"|max-height\s*:\s*(?:0(?:\.0+)?|\.0+)(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|$)"
+    r"|font-size\s*:\s*(?:0(?:\.0+)?|\.0+)(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|$)"
     r")",
     re.IGNORECASE,
 )
@@ -175,7 +176,7 @@ def _header_url_candidates(raw_value: str) -> list[str]:
     return [fallback] if fallback else []
 
 
-def _extract_canonical_from_headers(headers: Mapping[str, str]) -> str | None:
+def _extract_canonical_from_headers(headers: Mapping[str, str] | Message) -> str | None:
     """Return the first valid canonical URL from Archived-At or List-Archive headers."""
     items = [(key.lower(), value) for key, value in headers.items()]
     for header_name in _CANONICAL_HEADER_NAMES:
@@ -197,7 +198,7 @@ def _normalize_anchor_text(text: str) -> str:
 
 
 def extract_canonical_url(
-    raw_html: str | None, headers: Mapping[str, str] | None = None
+    raw_html: str | None, headers: Mapping[str, str] | Message | None = None
 ) -> str | None:
     """Extract a canonical HTTP(S) web URL from email headers or view-online links."""
     if headers is not None:
