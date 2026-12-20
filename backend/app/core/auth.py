@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 
 import jwt
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordBearer
 from jwt.exceptions import InvalidTokenError
 from sqlalchemy.orm import Session
@@ -158,47 +158,115 @@ def clear_failed_logins(client_ip: str) -> None:
 
 
 def create_access_token(
-    data: dict[str, str], expires_delta: timedelta | None = None
+    data: dict[str, object], expires_delta: timedelta | None = None
 ) -> str:
-    """Create a new access token."""
+    """Create a signed JWT access token with iat and exp claims."""
     secret_key = (env_settings.secret_key or "").strip()
     if not secret_key:
         raise ValueError("SECRET_KEY is not set, cannot create access tokens.")
+    now = datetime.now(UTC)
+    expire = now + (
+        expires_delta if expires_delta is not None else timedelta(minutes=15)
+    )
     to_encode: dict[str, object] = dict(data)
-    if expires_delta:
-        expire = datetime.now(UTC) + expires_delta
-    else:
-        expire = datetime.now(UTC) + timedelta(minutes=15)
-    to_encode.update({"exp": expire})
+    to_encode.update({"iat": now, "exp": expire})
     return jwt.encode(to_encode, secret_key, algorithm=env_settings.algorithm)
+
+
+def set_auth_cookie(response: Response, token: str, max_age_seconds: int) -> None:
+    """Set the HttpOnly authToken cookie with environment-appropriate flags."""
+    response.set_cookie(
+        key="authToken",
+        value=token,
+        httponly=True,
+        max_age=max_age_seconds,
+        expires=max_age_seconds,
+        samesite="lax",
+        secure=env_settings.production,
+        path="/",
+    )
+
+
+def get_session_duration(remember_me: bool) -> timedelta:
+    """Return the session duration for standard or remember-me authentication."""
+    if remember_me:
+        return timedelta(days=env_settings.remember_me_expire_days)
+    return timedelta(minutes=env_settings.access_token_expire_minutes)
+
+
+def _decode_verified_payload(
+    token: str | None, auth_creds: dict[str, str]
+) -> dict[str, object] | None:
+    """Decode and verify a JWT against configured credentials, returning its payload."""
+    secret_key = (env_settings.secret_key or "").strip()
+    expected_username = auth_creds.get("username")
+    if not token or not secret_key or not expected_username:
+        return None
+    try:
+        decoded = jwt.decode(token, secret_key, algorithms=[env_settings.algorithm])
+    except InvalidTokenError:
+        return None
+
+    username = decoded.get("sub")
+    if not isinstance(username, str) or not username:
+        return None
+    token_data = TokenData(username=username)
+    if token_data.username is None or not secrets.compare_digest(
+        token_data.username, expected_username
+    ):
+        return None
+
+    return {str(k): v for k, v in decoded.items()}
 
 
 def _verify_token_for_creds(
     token: str | None, auth_creds: dict[str, str]
 ) -> str | None:
     """Validate a JWT against configured credentials, returning username or None."""
-    secret_key = (env_settings.secret_key or "").strip()
-    if not token or not secret_key:
+    payload = _decode_verified_payload(token, auth_creds)
+    if payload is None:
         return None
-    try:
-        payload = jwt.decode(token, secret_key, algorithms=[env_settings.algorithm])
-        username = payload.get("sub")
-        if not isinstance(username, str) or not username:
-            return None
-        token_data = TokenData(username=username)
-    except InvalidTokenError:
-        return None
+    username = payload.get("sub")
+    return username if isinstance(username, str) else None
 
-    if token_data.username is None or not secrets.compare_digest(
-        token_data.username, auth_creds["username"]
+
+def maybe_refresh_auth_cookie(
+    response: Response, payload: dict[str, object], username: str
+) -> bool:
+    """Slide the authToken cookie forward when less than half its TTL remains."""
+    exp_raw = payload.get("exp")
+    if not isinstance(exp_raw, (int, float)) or isinstance(exp_raw, bool):
+        return False
+
+    remember_me = bool(payload.get("rem"))
+    now_ts = datetime.now(UTC).timestamp()
+    remaining_seconds = float(exp_raw) - now_ts
+
+    iat_raw = payload.get("iat")
+    if (
+        isinstance(iat_raw, (int, float))
+        and not isinstance(iat_raw, bool)
+        and float(exp_raw) > float(iat_raw)
     ):
-        return None
+        total_seconds = float(exp_raw) - float(iat_raw)
+    else:
+        total_seconds = get_session_duration(remember_me).total_seconds()
 
-    return token_data.username
+    if remaining_seconds >= total_seconds / 2:
+        return False
+
+    expires_delta = get_session_duration(remember_me)
+    new_token = create_access_token(
+        data={"sub": username, "rem": remember_me},
+        expires_delta=expires_delta,
+    )
+    set_auth_cookie(response, new_token, int(expires_delta.total_seconds()))
+    return True
 
 
 def protected_route(
     request: Request,
+    response: Response,
     token: str | None = Depends(oauth2_scheme),
     db: Session = Depends(get_db),
 ) -> str | None:
@@ -225,10 +293,13 @@ def protected_route(
         return None
 
     # Check HttpOnly cookies if Authorization header token is missing
-    if token is None:
-        token = request.cookies.get("authToken")
+    using_cookie = False
+    effective_token = token
+    if effective_token is None:
+        effective_token = request.cookies.get("authToken")
+        using_cookie = effective_token is not None
 
-    if token is None:
+    if effective_token is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Not authenticated",
@@ -242,13 +313,24 @@ def protected_route(
             detail="SECRET_KEY is not configured on the server.",
         )
 
-    username = _verify_token_for_creds(token, auth_creds)
-    if username is None:
+    payload = _decode_verified_payload(effective_token, auth_creds)
+    if payload is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    username = payload.get("sub")
+    if not isinstance(username, str) or not username:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if using_cookie:
+        maybe_refresh_auth_cookie(response, payload, username)
 
     return username
 

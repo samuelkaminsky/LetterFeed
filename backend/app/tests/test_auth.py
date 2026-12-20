@@ -1,11 +1,21 @@
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
+import jwt
 import pytest
+from fastapi import Response
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
-from app.core.auth import clear_auth_credentials_cache, get_client_ip
+from app.core.auth import (
+    clear_auth_credentials_cache,
+    get_client_ip,
+    maybe_refresh_auth_cookie,
+)
+from app.core.config import Settings
+from app.core.config import settings as env_settings
 from app.core.encryption import encrypt_string
 from app.crud.settings import create_or_update_settings
 from app.schemas.settings import SettingsCreate
@@ -167,6 +177,8 @@ def test_auth_with_env_vars(client: TestClient):
         mock_env_settings.secret_key = "test-secret"
         mock_env_settings.algorithm = "HS256"
         mock_env_settings.access_token_expire_minutes = 30
+        mock_env_settings.remember_me_expire_days = 7
+        mock_env_settings.production = False
 
         # Log in to get a token
         login_data = {"username": "env_admin", "password": "env_password"}
@@ -479,3 +491,231 @@ def test_login_rate_limit_ignores_spoofed_headers_from_testclient(
         },
     )
     assert blocked.status_code == 429
+
+
+def _setup_auth_user(db_session: Session) -> None:
+    create_or_update_settings(
+        db_session,
+        SettingsCreate(
+            imap_server="test.com",
+            imap_username="test",
+            imap_password="password",
+            auth_username="admin",
+            auth_password="password",
+        ),
+    )
+
+
+def _decode_token(token: str) -> dict[str, object]:
+    assert env_settings.secret_key
+    decoded = jwt.decode(
+        token, env_settings.secret_key, algorithms=[env_settings.algorithm]
+    )
+    return {str(k): v for k, v in decoded.items()}
+
+
+def test_login_standard_vs_remember_me(client: TestClient, db_session: Session):
+    """Standard login mints a 30-min token/cookie; remember_me mints 7 days."""
+    _setup_auth_user(db_session)
+
+    std_res = client.post(
+        "/auth/login", data={"username": "admin", "password": "password"}
+    )
+    assert std_res.status_code == 200
+    std_payload = _decode_token(std_res.json()["access_token"])
+    assert std_payload["rem"] is False
+    assert isinstance(std_payload["iat"], int)
+    assert isinstance(std_payload["exp"], int)
+    assert std_payload["exp"] - std_payload["iat"] == 30 * 60
+    assert "max-age=1800" in std_res.headers["set-cookie"].lower()
+
+    rem_res = client.post(
+        "/auth/login",
+        data={"username": "admin", "password": "password", "remember_me": "true"},
+    )
+    assert rem_res.status_code == 200
+    rem_payload = _decode_token(rem_res.json()["access_token"])
+    assert rem_payload["rem"] is True
+    assert isinstance(rem_payload["iat"], int)
+    assert isinstance(rem_payload["exp"], int)
+    assert rem_payload["exp"] - rem_payload["iat"] == 7 * 86400
+    assert "max-age=604800" in rem_res.headers["set-cookie"].lower()
+
+
+def test_refresh_endpoint_cookie_bearer_and_errors(
+    client: TestClient, db_session: Session
+):
+    """POST /auth/refresh validates auth, preserves rem, and rotates token/cookie."""
+    # Unconfigured auth returns 401 rather than silently allowing access.
+    assert client.post("/auth/refresh").status_code == 401
+
+    _setup_auth_user(db_session)
+
+    assert client.post("/auth/refresh").status_code == 401
+    assert (
+        client.post(
+            "/auth/refresh", headers={"Authorization": "Bearer invalid"}
+        ).status_code
+        == 401
+    )
+
+    client.cookies.set("authToken", "invalid-cookie-token")
+    assert client.post("/auth/refresh").status_code == 401
+    client.cookies.clear()
+
+    # Standard cookie session preserves rem=False.
+    std_login = client.post(
+        "/auth/login", data={"username": "admin", "password": "password"}
+    )
+    assert std_login.status_code == 200
+    std_refresh = client.post("/auth/refresh")
+    assert std_refresh.status_code == 200
+    std_body = std_refresh.json()
+    assert std_body["token_type"] == "bearer"
+    std_payload = _decode_token(std_body["access_token"])
+    assert std_payload["rem"] is False
+    assert std_payload["exp"] - std_payload["iat"] == 30 * 60
+    assert "max-age=1800" in std_refresh.headers["set-cookie"].lower()
+
+    # Remember-me cookie session preserves rem=True.
+    rem_login = client.post(
+        "/auth/login",
+        data={"username": "admin", "password": "password", "remember_me": "true"},
+    )
+    assert rem_login.status_code == 200
+    rem_token = rem_login.json()["access_token"]
+    rem_refresh = client.post("/auth/refresh")
+    assert rem_refresh.status_code == 200
+    rem_payload = _decode_token(rem_refresh.json()["access_token"])
+    assert rem_payload["rem"] is True
+    assert rem_payload["exp"] - rem_payload["iat"] == 7 * 86400
+    assert "max-age=604800" in rem_refresh.headers["set-cookie"].lower()
+
+    # Bearer remember-me token without cookie also refreshes and sets cookie.
+    client.cookies.clear()
+    bearer_refresh = client.post(
+        "/auth/refresh", headers={"Authorization": f"Bearer {rem_token}"}
+    )
+    assert bearer_refresh.status_code == 200
+    bearer_payload = _decode_token(bearer_refresh.json()["access_token"])
+    assert bearer_payload["rem"] is True
+    assert "max-age=604800" in bearer_refresh.headers["set-cookie"].lower()
+
+
+def test_sliding_session_refresh_cookie_and_bearer(
+    client: TestClient, db_session: Session
+):
+    """Cookie auth slides forward below 50% TTL; Bearer and fresh cookies do not."""
+    _setup_auth_user(db_session)
+    assert env_settings.secret_key
+    now = datetime.now(UTC)
+
+    # Fresh standard cookie (> 50% remaining: 20m left of 30m) does NOT refresh.
+    fresh_token = jwt.encode(
+        {
+            "sub": "admin",
+            "rem": False,
+            "iat": now - timedelta(minutes=10),
+            "exp": now + timedelta(minutes=20),
+        },
+        env_settings.secret_key,
+        algorithm=env_settings.algorithm,
+    )
+    client.cookies.clear()
+    client.cookies.set("authToken", fresh_token)
+    fresh_res = client.get("/auth/verify")
+    assert fresh_res.status_code == 200
+    assert "set-cookie" not in fresh_res.headers
+
+    # Aging standard cookie (< 50% remaining: 10m left of 30m) DOES refresh.
+    aging_token = jwt.encode(
+        {
+            "sub": "admin",
+            "rem": False,
+            "iat": now - timedelta(minutes=20),
+            "exp": now + timedelta(minutes=10),
+        },
+        env_settings.secret_key,
+        algorithm=env_settings.algorithm,
+    )
+    client.cookies.clear()
+    client.cookies.set("authToken", aging_token)
+    aging_res = client.get("/auth/verify")
+    assert aging_res.status_code == 200
+    assert "max-age=1800" in aging_res.headers["set-cookie"].lower()
+    renewed_std = _decode_token(aging_res.cookies["authToken"])
+    assert renewed_std["rem"] is False
+    assert renewed_std["exp"] - renewed_std["iat"] == 30 * 60
+
+    # Aging remember-me cookie (< 50% remaining: 2d left of 7d) DOES refresh with 7d TTL.
+    aging_rem_token = jwt.encode(
+        {
+            "sub": "admin",
+            "rem": True,
+            "iat": now - timedelta(days=5),
+            "exp": now + timedelta(days=2),
+        },
+        env_settings.secret_key,
+        algorithm=env_settings.algorithm,
+    )
+    client.cookies.clear()
+    client.cookies.set("authToken", aging_rem_token)
+    aging_rem_res = client.get("/auth/verify")
+    assert aging_rem_res.status_code == 200
+    assert "max-age=604800" in aging_rem_res.headers["set-cookie"].lower()
+    renewed_rem = _decode_token(aging_rem_res.cookies["authToken"])
+    assert renewed_rem["rem"] is True
+    assert renewed_rem["exp"] - renewed_rem["iat"] == 7 * 86400
+
+    # Legacy cookie without iat falls back to configured session duration.
+    legacy_token = jwt.encode(
+        {"sub": "admin", "exp": now + timedelta(minutes=5)},
+        env_settings.secret_key,
+        algorithm=env_settings.algorithm,
+    )
+    client.cookies.clear()
+    client.cookies.set("authToken", legacy_token)
+    legacy_res = client.get("/auth/verify")
+    assert legacy_res.status_code == 200
+    assert "max-age=1800" in legacy_res.headers["set-cookie"].lower()
+
+    # Bearer header must NOT trigger cookie renewal even if aging cookie is also present.
+    client.cookies.clear()
+    client.cookies.set("authToken", aging_token)
+    bearer_res = client.get(
+        "/auth/verify", headers={"Authorization": f"Bearer {aging_token}"}
+    )
+    assert bearer_res.status_code == 200
+    assert "set-cookie" not in bearer_res.headers
+
+
+def test_maybe_refresh_auth_cookie_edge_cases():
+    """maybe_refresh_auth_cookie ignores invalid exp claims and refreshes below half TTL."""
+    response = Response()
+    assert maybe_refresh_auth_cookie(response, {}, "admin") is False
+    assert maybe_refresh_auth_cookie(response, {"exp": "bad"}, "admin") is False
+    assert maybe_refresh_auth_cookie(response, {"exp": True}, "admin") is False
+    assert "set-cookie" not in response.headers
+
+
+def test_config_new_settings_defaults_and_bounds():
+    """Verify new IMAP, remember-me, and sync alert settings defaults and constraints."""
+    cfg = Settings()
+    assert cfg.imap_port == 993
+    assert cfg.imap_use_starttls is False
+    assert cfg.remember_me_expire_days == 7
+    assert cfg.sync_failure_alert_threshold == 3
+    assert cfg.sync_failure_alert_cooldown_minutes == 360
+
+    with pytest.raises(ValidationError):
+        Settings(imap_port=0)
+    with pytest.raises(ValidationError):
+        Settings(imap_port=65536)
+    with pytest.raises(ValidationError):
+        Settings(sync_failure_alert_threshold=0)
+    with pytest.raises(ValidationError):
+        Settings(sync_failure_alert_cooldown_minutes=0)
+    with pytest.raises(ValidationError):
+        Settings.model_validate({"REMEMBER_ME_EXPIRE_DAYS": 0})
+    with pytest.raises(ValidationError):
+        Settings.model_validate({"LETTERFEED_REMEMBER_ME_EXPIRE_DAYS": 0})

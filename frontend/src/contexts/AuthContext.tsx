@@ -13,7 +13,7 @@ import { useRouter } from "next/navigation"
 interface AuthContextType {
   isAuthenticated: boolean
   isAuthEnabled: boolean
-  login: (username: string, password: string) => Promise<void>
+  login: (username: string, password: string, rememberMe?: boolean) => Promise<void>
   logout: () => Promise<void>
   isLoading: boolean
 }
@@ -57,9 +57,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     checkAuth()
   }, [])
 
-  const login = async (username: string, password: string) => {
+  const login = async (username: string, password: string, rememberMe?: boolean) => {
     try {
-      await apiLogin(username, password)
+      if (rememberMe !== undefined) {
+        await apiLogin(username, password, rememberMe)
+      } else {
+        await apiLogin(username, password)
+      }
       setIsAuthenticated(true)
       router.push("/")
     } catch (error) {

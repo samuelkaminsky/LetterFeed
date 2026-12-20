@@ -127,6 +127,17 @@ else
   echo "WARNING: failed to configure unattended-upgrades" >&2
 fi
 
+# Bound journald storage so container logs shipped via the Docker journald
+# logging driver cannot fill the VM disk on an e2-micro.
+mkdir -p /etc/systemd/journald.conf.d
+cat > /etc/systemd/journald.conf.d/99-letterfeed.conf <<'EOF'
+[Journal]
+SystemMaxUse=100M
+RuntimeMaxUse=50M
+MaxRetentionSec=14day
+EOF
+systemctl restart systemd-journald || true
+
 # Prepare application directory
 mkdir -p /opt/letterfeed
 cd /opt/letterfeed
@@ -183,3 +194,163 @@ docker compose down || true
 
 # Start LetterFeed cleanly
 docker compose up -d
+
+# Install optional daily SQLite-to-GCS backup script and systemd timer.
+# It is a silent no-op when LETTERFEED_BACKUP_GCS_BUCKET is unset in .env.
+cat > /usr/local/bin/letterfeed-backup.sh <<'EOF'
+#!/bin/bash
+set -euo pipefail
+
+ENV_FILE="/opt/letterfeed/.env"
+COMPOSE_FILE="/opt/letterfeed/docker-compose.yml"
+KEEP_BACKUPS=7
+
+if [ ! -f "$ENV_FILE" ]; then
+  exit 0
+fi
+
+RAW_VALUE=""
+while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%$'\r'}"
+  trimmed="${line#"${line%%[![:space:]]*}"}"
+  case "$trimmed" in
+    LETTERFEED_BACKUP_GCS_BUCKET=*)
+      RAW_VALUE="${trimmed#LETTERFEED_BACKUP_GCS_BUCKET=}"
+      ;;
+  esac
+done < "$ENV_FILE"
+
+# Trim whitespace around the raw value
+RAW_VALUE="${RAW_VALUE#"${RAW_VALUE%%[![:space:]]*}"}"
+RAW_VALUE="${RAW_VALUE%"${RAW_VALUE##*[![:space:]]}"}"
+
+# Strip matching surrounding quotes, or strip unquoted trailing inline comment
+if [[ "$RAW_VALUE" == \"*\" && ${#RAW_VALUE} -ge 2 ]]; then
+  RAW_VALUE="${RAW_VALUE:1:${#RAW_VALUE}-2}"
+elif [[ "$RAW_VALUE" == \'*\' && ${#RAW_VALUE} -ge 2 ]]; then
+  RAW_VALUE="${RAW_VALUE:1:${#RAW_VALUE}-2}"
+else
+  RAW_VALUE="${RAW_VALUE%%#*}"
+  RAW_VALUE="${RAW_VALUE%"${RAW_VALUE##*[![:space:]]}"}"
+  if [[ "$RAW_VALUE" == \"*\" && ${#RAW_VALUE} -ge 2 ]]; then
+    RAW_VALUE="${RAW_VALUE:1:${#RAW_VALUE}-2}"
+  elif [[ "$RAW_VALUE" == \'*\' && ${#RAW_VALUE} -ge 2 ]]; then
+    RAW_VALUE="${RAW_VALUE:1:${#RAW_VALUE}-2}"
+  fi
+fi
+
+# Re-trim whitespace after quote removal
+RAW_VALUE="${RAW_VALUE#"${RAW_VALUE%%[![:space:]]*}"}"
+RAW_VALUE="${RAW_VALUE%"${RAW_VALUE##*[![:space:]]}"}"
+
+if [ -z "$RAW_VALUE" ]; then
+  exit 0
+fi
+
+# Normalize optional gs:// prefix and trailing slash
+BUCKET="${RAW_VALUE#gs://}"
+BUCKET="${BUCKET%/}"
+
+if [ -z "$BUCKET" ] || [[ ! "$BUCKET" =~ ^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$ ]] || [[ "$BUCKET" == *..* ]]; then
+  echo "ERROR: Invalid LETTERFEED_BACKUP_GCS_BUCKET value; expected a valid GCS bucket name (with optional gs:// prefix)" >&2
+  exit 1
+fi
+
+CONTAINER_ID="$(docker compose -f "$COMPOSE_FILE" ps --status running -q backend 2>/dev/null || true)"
+if [ -z "$CONTAINER_ID" ]; then
+  echo "WARNING: LetterFeed backend container is not running; skipping backup" >&2
+  exit 0
+fi
+
+HOST_TMP="$(umask 077 && mktemp /tmp/letterfeed-backup.XXXXXX.db.gz)"
+chmod 600 "$HOST_TMP"
+CONTAINER_TMP=""
+
+cleanup() {
+  rm -f "$HOST_TMP"
+  if [ -n "$CONTAINER_TMP" ]; then
+    docker exec "$CONTAINER_ID" rm -f "$CONTAINER_TMP" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+CONTAINER_TMP="$(docker exec "$CONTAINER_ID" python3 -c 'import tempfile; f = tempfile.NamedTemporaryFile(prefix="letterfeed-backup-", suffix=".db", delete=False); f.close(); print(f.name)')"
+if [ -z "$CONTAINER_TMP" ]; then
+  echo "ERROR: Failed to create temporary backup file inside backend container" >&2
+  exit 1
+fi
+
+docker exec "$CONTAINER_ID" python3 -c '
+import shutil, sqlite3, sys
+tmp_path = sys.argv[1]
+src = sqlite3.connect("file:/data/letterfeed.db?mode=ro", uri=True)
+try:
+    dst = sqlite3.connect(tmp_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+finally:
+    src.close()
+with open(tmp_path, "rb") as fh:
+    shutil.copyfileobj(fh, sys.stdout.buffer)
+' "$CONTAINER_TMP" | gzip -c > "$HOST_TMP"
+
+docker exec "$CONTAINER_ID" rm -f "$CONTAINER_TMP" >/dev/null 2>&1 || true
+CONTAINER_TMP=""
+
+if [ ! -s "$HOST_TMP" ]; then
+  echo "ERROR: Backup archive is empty" >&2
+  exit 1
+fi
+
+BACKUP_URI="gs://${BUCKET}/backups/letterfeed-$(date -u +%Y%m%d).db.gz"
+gcloud storage cp --quiet "$HOST_TMP" "$BACKUP_URI"
+
+if LIST_OUTPUT="$(gcloud storage ls --quiet "gs://${BUCKET}/backups/letterfeed-*.db.gz")"; then
+  mapfile -t BACKUPS < <(
+    printf '%s\n' "$LIST_OUTPUT" \
+      | grep -E '/letterfeed-[0-9]{8}\.db\.gz$' \
+      | LC_ALL=C sort -u \
+      || true
+  )
+  TOTAL="${#BACKUPS[@]}"
+  if [ "$TOTAL" -gt "$KEEP_BACKUPS" ]; then
+    DELETE_COUNT=$((TOTAL - KEEP_BACKUPS))
+    printf '%s\n' "${BACKUPS[@]:0:$DELETE_COUNT}" | gcloud storage rm --quiet --read-paths-from-stdin
+  fi
+else
+  echo "WARNING: Failed to list existing backups for retention pruning" >&2
+fi
+EOF
+chmod 755 /usr/local/bin/letterfeed-backup.sh
+
+cat > /etc/systemd/system/letterfeed-backup.service <<'EOF'
+[Unit]
+Description=Back up LetterFeed SQLite database to Google Cloud Storage
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/letterfeed-backup.sh
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=25%
+EOF
+
+cat > /etc/systemd/system/letterfeed-backup.timer <<'EOF'
+[Unit]
+Description=Daily LetterFeed SQLite backup to Google Cloud Storage
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload || true
+systemctl enable --now letterfeed-backup.timer || true

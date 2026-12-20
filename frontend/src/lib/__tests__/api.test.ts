@@ -5,6 +5,7 @@ import {
   updateNewsletter,
   deleteNewsletter,
   rotateNewsletterId,
+  backfillNewsletter,
   getNewsletterEntries,
   deleteNewsletterEntry,
   previewExtractHtml,
@@ -92,6 +93,26 @@ describe("API Functions", () => {
         credentials: "same-origin",
       })
       expect(toast.error).not.toHaveBeenCalled()
+    })
+
+    it("appends remember_me=true only when rememberMe is true", async () => {
+      mockFetch({ access_token: "test-token", token_type: "bearer" })
+      await login("user", "pass", false)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ username: "user", password: "pass" }),
+        credentials: "same-origin",
+      })
+
+      mockFetch({ access_token: "test-token", token_type: "bearer" })
+      await login("user", "pass", true)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ username: "user", password: "pass", remember_me: "true" }),
+        credentials: "same-origin",
+      })
     })
 
     it("should throw a toasted error if login fails", async () => {
@@ -451,6 +472,8 @@ describe("API Functions", () => {
       expect(getTagFeedUrl("tech", "tok-1")).toBe(`${API_BASE_URL}/feeds/tag/tech?token=tok-1`)
       expect(getTagFeedUrl("tech", "tok-1", "rss")).toBe(`${API_BASE_URL}/feeds/tag/tech?token=tok-1&format=rss`)
       expect(getTagFeedUrl("tech", null, "json")).toBe(`${API_BASE_URL}/feeds/tag/tech?format=json`)
+      expect(getTagFeedUrl("tech", "tok-1", "atom", false)).toBe(`${API_BASE_URL}/feeds/tag/tech`)
+      expect(getTagFeedUrl("tech", "tok-1", "rss", false)).toBe(`${API_BASE_URL}/feeds/tag/tech?format=rss`)
     })
   })
 
@@ -498,6 +521,28 @@ describe("API Functions", () => {
       await expect(rotateNewsletterId("old-id")).resolves.toEqual(updated)
       expect(fetch).toHaveBeenCalledWith(`${API_BASE_URL}/newsletters/old-id/rotate-id`, {
         method: "POST",
+        credentials: "same-origin",
+      })
+    })
+
+    it("backfills newsletter emails with default and custom options", async () => {
+      const response = { checked: 5, ingested: 2, skipped_existing: 3 }
+      mockFetch(response)
+
+      await expect(backfillNewsletter("nl/1")).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/nl%2F1/backfill`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ days: 7, limit: 10 }),
+        credentials: "same-origin",
+      })
+
+      mockFetch(response)
+      await expect(backfillNewsletter("nl-1", { days: 30, limit: 25 })).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/nl-1/backfill`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ days: 30, limit: 25 }),
         credentials: "same-origin",
       })
     })

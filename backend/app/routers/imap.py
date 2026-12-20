@@ -7,7 +7,7 @@ from typing import List
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -38,6 +38,16 @@ class ImapSyncStatus(SyncStatus):
     """Sync status response including the next scheduled run timestamp."""
 
     next_run_at: datetime | None = None
+
+    @field_serializer("next_run_at", when_used="json")
+    def serialize_next_run_at(self, value: datetime | None) -> str | None:
+        """Serialize next_run_at as a UTC ISO-8601 string in JSON output."""
+        if value is None:
+            return None
+        utc_dt = (
+            value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        )
+        return utc_dt.isoformat()
 
 
 class MasterFeedTokenResponse(BaseModel):
@@ -90,9 +100,12 @@ def test_connection(
         # Use provided test settings
         server = settings_data.imap_server
         username = settings_data.imap_username
+        port = settings_data.imap_port
+        use_starttls = settings_data.imap_use_starttls
 
-        # Only reuse the stored password when both server and username match
-        # so changing the server cannot exfiltrate saved credentials.
+        # Only reuse the stored password when server, username, port, and
+        # STARTTLS mode all match so changing target or transport settings
+        # cannot exfiltrate saved credentials.
         password: str | None
         if settings_data.imap_password:
             password = settings_data.imap_password
@@ -104,12 +117,16 @@ def test_connection(
             saved_user = (
                 (db_settings.imap_username or "").strip().lower() if db_settings else ""
             )
+            saved_port = db_settings.imap_port if db_settings else None
+            saved_starttls = db_settings.imap_use_starttls if db_settings else None
             if (
                 db_settings
                 and saved_server
                 and saved_user
                 and saved_server == server.strip().lower()
                 and saved_user == username.strip().lower()
+                and saved_port == port
+                and saved_starttls == use_starttls
             ):
                 password = db_settings.imap_password
             else:
@@ -123,11 +140,15 @@ def test_connection(
         server = db_settings.imap_server
         username = db_settings.imap_username
         password = db_settings.imap_password
+        port = db_settings.imap_port
+        use_starttls = db_settings.imap_use_starttls
 
     is_successful, message = _test_imap_connection(
         server=server,
         username=username,
         password=password,
+        port=port,
+        use_starttls=use_starttls,
     )
 
     if not is_successful:
@@ -151,6 +172,8 @@ def read_folders(db: Session = Depends(get_db)):
         server=db_settings.imap_server,
         username=db_settings.imap_username,
         password=db_settings.imap_password,
+        port=db_settings.imap_port,
+        use_starttls=db_settings.imap_use_starttls,
     )
 
     logger.info(f"Found {len(folders)} IMAP folders")

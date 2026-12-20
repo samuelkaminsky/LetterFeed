@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     imap_server: str = ""
     imap_username: str = ""
     imap_password: str = ""
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    imap_use_starttls: bool = False
     search_folder: str = "INBOX"
     move_to_folder: str | None = None
     mark_as_read: bool = False
@@ -53,6 +55,13 @@ class Settings(BaseSettings):
     )
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
+    remember_me_expire_days: int = Field(
+        default=7,
+        ge=1,
+        validation_alias=AliasChoices(
+            "REMEMBER_ME_EXPIRE_DAYS", "LETTERFEED_REMEMBER_ME_EXPIRE_DAYS"
+        ),
+    )
     master_feed_limit: int = Field(
         default=100,
         validation_alias=AliasChoices(
@@ -76,6 +85,8 @@ class Settings(BaseSettings):
     smtp_username: str | None = None
     smtp_password: str | None = None
     notification_email_to: str | None = None
+    sync_failure_alert_threshold: int = Field(default=3, ge=1)
+    sync_failure_alert_cooldown_minutes: int = Field(default=360, ge=1)
     cors_origins: str = Field(
         default="",
         validation_alias=AliasChoices("CORS_ORIGINS", "LETTERFEED_CORS_ORIGINS"),

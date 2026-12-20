@@ -1,6 +1,6 @@
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from readability import Document
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -21,6 +21,8 @@ from app.crud.newsletters import (
 )
 from app.schemas.entries import Entry, EntryCreate
 from app.schemas.newsletters import (
+    BackfillRequest,
+    BackfillResponse,
     DeleteEntryResponse,
     Newsletter,
     NewsletterCreate,
@@ -28,6 +30,7 @@ from app.schemas.newsletters import (
     PreviewExtractRequest,
     PreviewExtractResponse,
 )
+from app.services.email_processor import backfill_newsletter_emails
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -146,6 +149,33 @@ def rotate_existing_newsletter_id(newsletter_id: str, db: Session = Depends(get_
         logger.warning(f"Newsletter with id={newsletter_id} not found, cannot rotate")
         raise HTTPException(status_code=404, detail="Newsletter not found")
     return db_newsletter
+
+
+@router.post(
+    "/newsletters/{newsletter_id}/backfill",
+    response_model=BackfillResponse,
+)
+def backfill_newsletter(
+    newsletter_id: str,
+    payload: BackfillRequest = Body(default_factory=BackfillRequest),
+    db: Session = Depends(get_db),
+) -> BackfillResponse:
+    """Backfill recent emails for a newsletter from IMAP in read-only mode."""
+    logger.info(
+        f"Request to backfill newsletter_id={newsletter_id} "
+        f"(days={payload.days}, limit={payload.limit})"
+    )
+    try:
+        return backfill_newsletter_emails(
+            db, newsletter_id, days=payload.days, limit=payload.limit
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        logger.error(f"IMAP backfill failed for newsletter_id={newsletter_id}: {exc}")
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 @router.get("/newsletters/{newsletter_id}/entries", response_model=list[Entry])

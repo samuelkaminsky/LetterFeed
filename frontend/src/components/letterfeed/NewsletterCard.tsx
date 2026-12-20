@@ -5,10 +5,16 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Rss, Mail, ExternalLink, Edit, Copy, Check, Pause, Play, FileText } from "lucide-react"
-import { Newsletter, getFeedUrl } from "@/lib/api"
+import { Newsletter, getFeedUrl, type FeedFormat } from "@/lib/api"
 import { formatDateTime, normalizeTags } from "@/lib/utils"
 import { toast } from "sonner"
 import { toAbsoluteUrl, useOrigin } from "@/hooks/useOrigin"
+
+const FEED_FORMATS: { value: FeedFormat; label: string }[] = [
+  { value: "atom", label: "Atom" },
+  { value: "rss", label: "RSS" },
+  { value: "json", label: "JSON" },
+]
 
 interface NewsletterCardProps {
   newsletter: Newsletter
@@ -25,7 +31,8 @@ export function NewsletterCard({
   onViewEntries,
   isAuthEnabled = true,
 }: NewsletterCardProps) {
-  const feedUrl = getFeedUrl(newsletter, isAuthEnabled)
+  const [format, setFormat] = useState<FeedFormat>("atom")
+  const feedUrl = getFeedUrl(newsletter, isAuthEnabled, format)
   const absoluteUrl = toAbsoluteUrl(feedUrl, useOrigin())
   const [copied, setCopied] = useState(false)
   const tags = normalizeTags(newsletter.tags)
@@ -111,9 +118,37 @@ export function NewsletterCard({
         </div>
 
         <div className="space-y-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            RSS Feed URL
-          </h4>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              RSS Feed URL
+            </h4>
+            <div
+              role="group"
+              aria-label="Feed format"
+              className="inline-flex rounded-md border border-border overflow-hidden"
+            >
+              {FEED_FORMATS.map(({ value, label }, index) => {
+                const isSelected = format === value
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => setFormat(value)}
+                    aria-pressed={isSelected}
+                    className={`px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                      index > 0 ? "border-l border-border" : ""
+                    } ${
+                      isSelected
+                        ? "bg-primary text-primary-foreground"
+                        : "bg-background text-muted-foreground hover:bg-muted"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
           <div className="flex items-center gap-1.5 bg-neutral-50 dark:bg-neutral-800/50 p-1.5 rounded-md border border-neutral-200 dark:border-neutral-800">
             <span className="font-mono text-[10px] text-neutral-600 dark:text-neutral-400 break-all select-all flex-grow px-1 py-0.5 min-w-0">
               {absoluteUrl}
