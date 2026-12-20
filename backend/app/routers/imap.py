@@ -5,9 +5,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import List
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, field_serializer
+from sqlalchemy import func
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -24,9 +25,13 @@ from app.crud.settings import (
 from app.crud.settings import (
     rotate_master_feed_token as rotate_stored_master_feed_token,
 )
+from app.models.entries import Entry
+from app.models.newsletters import Newsletter
+from app.schemas.imap import DatabaseStats, DiscoverSendersResponse
 from app.schemas.settings import Settings, SettingsCreate
 from app.services.email_processor import (
     ProcessingInProgressError,
+    discover_inbox_senders,
     start_background_email_processing,
 )
 
@@ -282,3 +287,87 @@ def rotate_master_feed_token(db: Session = Depends(get_db)) -> MasterFeedTokenRe
         logger.warning("Cannot rotate master feed token: settings not found")
         raise HTTPException(status_code=404, detail="IMAP settings not found")
     return MasterFeedTokenResponse(master_feed_token=new_token)
+
+
+def _get_sqlite_database_size_bytes() -> int | None:
+    """Return the SQLite database file size plus WAL file size when present."""
+    try:
+        url = make_url(settings.database_url)
+    except Exception as exc:
+        logger.warning(f"Invalid DATABASE_URL while computing stats: {exc}")
+        return None
+
+    if url.get_backend_name() != "sqlite":
+        return None
+
+    db_path = url.database
+    if not db_path or db_path == ":memory:" or url.query.get("mode") == "memory":
+        return None
+
+    resolved_path = Path(db_path).resolve()
+    if not resolved_path.is_file():
+        return None
+
+    try:
+        total_size = resolved_path.stat().st_size
+    except OSError as exc:
+        logger.warning(f"Failed to stat SQLite database {resolved_path}: {exc}")
+        return None
+
+    wal_path = Path(f"{resolved_path}-wal")
+    if wal_path.is_file():
+        try:
+            total_size += wal_path.stat().st_size
+        except OSError as exc:
+            logger.warning(f"Failed to stat SQLite WAL file {wal_path}: {exc}")
+
+    return total_size
+
+
+@router.get("/imap/discover", response_model=DiscoverSendersResponse)
+def discover_senders(
+    days: int = Query(default=30, ge=1, le=90),
+    folder: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> DiscoverSendersResponse:
+    """Discover unregistered candidate newsletter senders from IMAP."""
+    logger.info(
+        f"Request to discover IMAP senders (days={days}, folder={folder}, limit={limit})"
+    )
+    try:
+        return discover_inbox_senders(db, days=days, folder=folder, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        logger.error(f"IMAP sender discovery failed: {exc}")
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.get("/imap/stats", response_model=DatabaseStats)
+def read_database_stats(db: Session = Depends(get_db)) -> DatabaseStats:
+    """Return database storage size, newsletter counts, and entry statistics."""
+    total_newsletters = int(db.query(func.count(Newsletter.id)).scalar() or 0)
+    active_newsletters = int(
+        db.query(func.count(Newsletter.id))
+        .filter(Newsletter.is_active.is_(True))
+        .scalar()
+        or 0
+    )
+    paused_newsletters = total_newsletters - active_newsletters
+    total_entries_raw, oldest_entry_at, newest_entry_at = db.query(
+        func.count(Entry.id),
+        func.min(Entry.received_at),
+        func.max(Entry.received_at),
+    ).one()
+
+    return DatabaseStats(
+        database_size_bytes=_get_sqlite_database_size_bytes(),
+        total_newsletters=total_newsletters,
+        active_newsletters=active_newsletters,
+        paused_newsletters=paused_newsletters,
+        total_entries=int(total_entries_raw or 0),
+        oldest_entry_at=oldest_entry_at,
+        newest_entry_at=newest_entry_at,
+        feed_retention_days=settings.feed_retention_days,
+    )

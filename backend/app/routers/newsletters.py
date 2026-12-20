@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import List
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -14,6 +15,7 @@ from app.crud.newsletters import (
     SlugConflictError,
     create_newsletter,
     delete_newsletter,
+    get_all_newsletters_for_processing,
     get_newsletter_by_identifier,
     get_newsletters,
     rotate_newsletter_id,
@@ -25,12 +27,20 @@ from app.schemas.newsletters import (
     BackfillResponse,
     DeleteEntryResponse,
     Newsletter,
+    NewsletterConfigItem,
     NewsletterCreate,
+    NewsletterExportPayload,
+    NewsletterImportRequest,
+    NewsletterImportResponse,
     NewsletterUpdate,
     PreviewExtractRequest,
     PreviewExtractResponse,
+    ReextractResponse,
 )
-from app.services.email_processor import backfill_newsletter_emails
+from app.services.email_processor import (
+    backfill_newsletter_emails,
+    reextract_newsletter_entries,
+)
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -82,6 +92,113 @@ def preview_extract_html(payload: PreviewExtractRequest) -> PreviewExtractRespon
         logger.warning(f"Readability extraction failed during preview: {e}")
         extracted = raw_sanitized
     return PreviewExtractResponse(raw_sanitized=raw_sanitized, extracted=extracted)
+
+
+def _parse_tags_list(raw_tags: str | None) -> list[str]:
+    """Split a comma-separated tag string into a list of non-empty tag names."""
+    if not raw_tags:
+        return []
+    return [tag.strip() for tag in raw_tags.split(",") if tag.strip()]
+
+
+@router.get("/newsletters/export", response_model=NewsletterExportPayload)
+def export_newsletters(db: Session = Depends(get_db)) -> NewsletterExportPayload:
+    """Export all newsletter configurations without IDs, credentials, or entries."""
+    logger.info("Request to export newsletter configurations")
+    newsletters = get_newsletters(db)
+    items = [
+        NewsletterConfigItem(
+            name=nl.name,
+            slug=nl.slug,
+            sender_emails=[sender.email for sender in nl.senders],
+            search_folder=nl.search_folder,
+            move_to_folder=nl.move_to_folder,
+            is_active=True if nl.is_active is None else nl.is_active,
+            extract_content=bool(nl.extract_content),
+            tags=_parse_tags_list(nl.tags),
+            subject_filter=nl.subject_filter,
+            list_id_filter=nl.list_id_filter,
+            mark_as_read=nl.mark_as_read,
+            keep_in_folder=bool(nl.keep_in_folder),
+        )
+        for nl in newsletters
+    ]
+    return NewsletterExportPayload(
+        version=1,
+        exported_at=datetime.now(UTC),
+        newsletters=items,
+    )
+
+
+@router.post("/newsletters/import", response_model=NewsletterImportResponse)
+def import_newsletters(
+    payload: NewsletterImportRequest,
+    db: Session = Depends(get_db),
+) -> NewsletterImportResponse:
+    """Import newsletter configurations, optionally skipping existing matches."""
+    logger.info(
+        f"Request to import {len(payload.newsletters)} newsletter configuration(s) "
+        f"(skip_existing={payload.skip_existing})"
+    )
+    existing = get_all_newsletters_for_processing(db)
+    existing_slugs: set[str] = {nl.slug for nl in existing if nl.slug}
+    existing_sender_sets: set[frozenset[str]] = {
+        frozenset(sender.email.lower() for sender in nl.senders)
+        for nl in existing
+        if nl.senders
+    }
+    registered_senders: set[str] = {
+        sender.email.lower() for nl in existing for sender in nl.senders
+    }
+
+    created = 0
+    skipped = 0
+    errors: list[str] = []
+
+    for item in payload.newsletters:
+        item_sender_set = frozenset(email.lower() for email in item.sender_emails)
+        slug_matches = bool(item.slug and item.slug in existing_slugs)
+        senders_match = bool(
+            item_sender_set
+            and (
+                item_sender_set in existing_sender_sets
+                or item_sender_set.issubset(registered_senders)
+            )
+        )
+
+        if payload.skip_existing and (slug_matches or senders_match):
+            skipped += 1
+            continue
+
+        try:
+            db_newsletter = create_newsletter(db=db, newsletter=item)
+            if db_newsletter is None:
+                errors.append(
+                    f"Failed to import '{item.name}': slug '{item.slug}' is already in use."
+                )
+                continue
+        except (IntegrityError, SlugConflictError, ValueError) as exc:
+            db.rollback()
+            logger.warning(f"Failed to import newsletter '{item.name}': {exc}")
+            errors.append(f"Failed to import '{item.name}': {exc}")
+            continue
+        except Exception as exc:
+            db.rollback()
+            logger.error(
+                f"Unexpected error importing newsletter '{item.name}': {exc}",
+                exc_info=True,
+            )
+            errors.append(f"Failed to import '{item.name}': {exc}")
+            continue
+
+        created += 1
+        if db_newsletter.slug:
+            existing_slugs.add(db_newsletter.slug)
+        if item_sender_set:
+            existing_sender_sets.add(item_sender_set)
+            registered_senders.update(item_sender_set)
+
+    return NewsletterImportResponse(created=created, skipped=skipped, errors=errors)
 
 
 @router.get("/newsletters/{newsletter_id}", response_model=Newsletter)
@@ -176,6 +293,22 @@ def backfill_newsletter(
     except RuntimeError as exc:
         logger.error(f"IMAP backfill failed for newsletter_id={newsletter_id}: {exc}")
         raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.post(
+    "/newsletters/{newsletter_id}/reextract-entries",
+    response_model=ReextractResponse,
+)
+def reextract_entries(
+    newsletter_id: str,
+    db: Session = Depends(get_db),
+) -> ReextractResponse:
+    """Re-extract and sanitize stored entry bodies for a newsletter."""
+    logger.info(f"Request to re-extract entries for newsletter_id={newsletter_id}")
+    try:
+        return reextract_newsletter_entries(db, newsletter_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @router.get("/newsletters/{newsletter_id}/entries", response_model=list[Entry])
