@@ -1,7 +1,12 @@
-from sqlalchemy import Boolean, Column, ForeignKey, String, UniqueConstraint
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING
+
+from sqlalchemy import Boolean, ForeignKey, String, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+
+if TYPE_CHECKING:
+    from app.models.entries import Entry
 
 
 class Newsletter(Base):
@@ -9,21 +14,26 @@ class Newsletter(Base):
 
     __tablename__ = "newsletters"
 
-    id = Column(String, primary_key=True)
-    slug = Column(String, unique=True, index=True, nullable=True)
-    name = Column(String)
-    search_folder = Column(String, nullable=True)
-    move_to_folder = Column(String, nullable=True)
-    is_active = Column(Boolean, default=True)
-    extract_content = Column(Boolean, default=False)
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    slug: Mapped[str | None] = mapped_column(
+        String, unique=True, index=True, nullable=True
+    )
+    name: Mapped[str] = mapped_column(String, nullable=True)
+    search_folder: Mapped[str | None] = mapped_column(String, nullable=True)
+    move_to_folder: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=True)
+    extract_content: Mapped[bool] = mapped_column(Boolean, default=False, nullable=True)
+    tags: Mapped[str | None] = mapped_column(String, nullable=True)
+    subject_filter: Mapped[str | None] = mapped_column(String, nullable=True)
+    list_id_filter: Mapped[str | None] = mapped_column(String, nullable=True)
 
-    senders = relationship(
+    senders: Mapped[list["Sender"]] = relationship(
         "Sender",
         back_populates="newsletter",
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    entries = relationship(
+    entries: Mapped[list["Entry"]] = relationship(
         "Entry",
         back_populates="newsletter",
         cascade="all, delete-orphan",
@@ -36,13 +46,15 @@ class Sender(Base):
 
     __tablename__ = "senders"
 
-    id = Column(String, primary_key=True)
-    email = Column(String, index=True, nullable=False)
-    newsletter_id = Column(
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    email: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    newsletter_id: Mapped[str] = mapped_column(
         String, ForeignKey("newsletters.id", ondelete="CASCADE"), nullable=False
     )
 
-    newsletter = relationship("Newsletter", back_populates="senders")
+    newsletter: Mapped["Newsletter"] = relationship(
+        "Newsletter", back_populates="senders"
+    )
 
     __table_args__ = (
         UniqueConstraint("email", "newsletter_id", name="uq_sender_email_newsletter"),

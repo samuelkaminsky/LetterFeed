@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import Column, DateTime, String, Text
+from sqlalchemy import DateTime, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
 
@@ -10,7 +11,9 @@ class FeedCache(Base):
 
     __tablename__ = "feed_caches"
 
-    feed_id = Column(String, primary_key=True)
-    etag = Column(String, nullable=False)
-    content = Column(Text, nullable=False)
-    generated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
+    feed_id: Mapped[str] = mapped_column(String, primary_key=True)
+    etag: Mapped[str] = mapped_column(String, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    generated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=True
+    )

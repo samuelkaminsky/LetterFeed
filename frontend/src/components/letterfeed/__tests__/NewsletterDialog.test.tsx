@@ -12,6 +12,7 @@ jest.mock("@/lib/api", () => ({
   createNewsletter: jest.fn(),
   updateNewsletter: jest.fn(),
   deleteNewsletter: jest.fn(),
+  rotateNewsletterId: jest.fn(),
 }))
 
 jest.mock("sonner", () => ({
@@ -24,6 +25,8 @@ jest.mock("sonner", () => ({
 const mockedApi = api as jest.Mocked<typeof api>
 const mockedToast = toast as jest.Mocked<typeof toast>
 
+const SENDER_PLACEHOLDER = /newsletter@example\.com or \*@example\.com/i
+
 const mockNewsletter: Newsletter = {
   id: "1",
   name: "Existing Newsletter",
@@ -34,6 +37,9 @@ const mockNewsletter: Newsletter = {
   entries_count: 5,
   search_folder: "",
   move_to_folder: "",
+  tags: ["tech"],
+  subject_filter: "Weekly",
+  list_id_filter: "news.example.com",
 }
 
 describe("NewsletterDialog", () => {
@@ -45,7 +51,7 @@ describe("NewsletterDialog", () => {
   })
 
   describe("Add Mode", () => {
-    it("allows user to fill out the form and submit", async () => {
+    it("allows user to fill out the form including tags and filters and submit", async () => {
       mockedApi.createNewsletter.mockResolvedValueOnce({
         id: "2",
         name: "My New Newsletter",
@@ -54,6 +60,9 @@ describe("NewsletterDialog", () => {
         extract_content: false,
         senders: [{ id: "2", email: "test@example.com" }],
         entries_count: 0,
+        tags: ["tech", "ai"],
+        subject_filter: "Digest",
+        list_id_filter: "list.example.com",
       })
 
       render(<NewsletterDialog isOpen={true} folderOptions={["INBOX", "Archive"]} onOpenChange={handleOpenChange} onSuccess={handleSuccess} />)
@@ -65,7 +74,10 @@ describe("NewsletterDialog", () => {
 
       fireEvent.change(screen.getByLabelText(/Newsletter Name/i), { target: { value: "My New Newsletter" } })
       fireEvent.change(screen.getByLabelText(/Custom URL/i), { target: { value: "my-new-newsletter" } })
-      fireEvent.change(screen.getByPlaceholderText(/Enter email address/i), { target: { value: "test@example.com" } })
+      fireEvent.change(screen.getByLabelText(/Tags/i), { target: { value: "tech, ai, TECH" } })
+      fireEvent.change(screen.getByPlaceholderText(SENDER_PLACEHOLDER), { target: { value: "test@example.com" } })
+      fireEvent.change(screen.getByLabelText(/Subject Filter/i), { target: { value: "Digest" } })
+      fireEvent.change(screen.getByLabelText(/List-ID Filter/i), { target: { value: "list.example.com" } })
 
       fireEvent.click(screen.getByRole("button", { name: /Register Newsletter/i }))
 
@@ -78,9 +90,41 @@ describe("NewsletterDialog", () => {
           search_folder: null,
           move_to_folder: null,
           extract_content: false,
+          tags: ["tech", "ai"],
+          subject_filter: "Digest",
+          list_id_filter: "list.example.com",
         })
         expect(handleSuccess).toHaveBeenCalledTimes(1)
         expect(handleOpenChange).toHaveBeenCalledWith(false)
+      })
+    })
+
+    it("accepts wildcard sender patterns using text input type", async () => {
+      mockedApi.createNewsletter.mockResolvedValueOnce({
+        id: "10",
+        name: "Wildcard News",
+        slug: null,
+        is_active: true,
+        extract_content: false,
+        senders: [{ id: "1", email: "*@example.com" }],
+        entries_count: 0,
+      })
+
+      render(<NewsletterDialog isOpen={true} folderOptions={[]} onOpenChange={handleOpenChange} onSuccess={handleSuccess} />)
+
+      const senderInput = screen.getByPlaceholderText(SENDER_PLACEHOLDER)
+      expect(senderInput).toHaveAttribute("type", "text")
+
+      fireEvent.change(screen.getByLabelText(/Newsletter Name/i), { target: { value: "Wildcard News" } })
+      fireEvent.change(senderInput, { target: { value: "*@example.com" } })
+      fireEvent.click(screen.getByRole("button", { name: /Register Newsletter/i }))
+
+      await waitFor(() => {
+        expect(mockedApi.createNewsletter).toHaveBeenCalledWith(
+          expect.objectContaining({
+            sender_emails: ["*@example.com"],
+          })
+        )
       })
     })
 
@@ -90,7 +134,7 @@ describe("NewsletterDialog", () => {
       fireEvent.change(screen.getByLabelText(/Newsletter Name/i), { target: { value: "Valid Name" } })
       fireEvent.click(screen.getByRole("button", { name: /Add Another Email/i }))
 
-      const emailInputs = screen.getAllByPlaceholderText(/Enter email address/i)
+      const emailInputs = screen.getAllByPlaceholderText(SENDER_PLACEHOLDER)
       fireEvent.change(emailInputs[0], { target: { value: "valid@example.com" } })
       fireEvent.change(emailInputs[1], { target: { value: "not-an-email" } })
 
@@ -118,7 +162,7 @@ describe("NewsletterDialog", () => {
       fireEvent.change(screen.getByLabelText(/Newsletter Name/i), { target: { value: "Deduped" } })
       fireEvent.click(screen.getByRole("button", { name: /Add Another Email/i }))
 
-      const emailInputs = screen.getAllByPlaceholderText(/Enter email address/i)
+      const emailInputs = screen.getAllByPlaceholderText(SENDER_PLACEHOLDER)
       fireEvent.change(emailInputs[0], { target: { value: "  news@example.com  " } })
       fireEvent.change(emailInputs[1], { target: { value: "NEWS@example.com" } })
       fireEvent.click(screen.getByLabelText(/Active \(check for new emails\)/i))
@@ -151,11 +195,11 @@ describe("NewsletterDialog", () => {
 
     it("allows adding and removing email fields", () => {
       render(<NewsletterDialog isOpen={true} folderOptions={[]} onOpenChange={() => {}} onSuccess={() => {}} />)
-      expect(screen.getAllByPlaceholderText(/Enter email address/i)).toHaveLength(1)
+      expect(screen.getAllByPlaceholderText(SENDER_PLACEHOLDER)).toHaveLength(1)
       fireEvent.click(screen.getByRole("button", { name: /Add Another Email/i }))
-      expect(screen.getAllByPlaceholderText(/Enter email address/i)).toHaveLength(2)
+      expect(screen.getAllByPlaceholderText(SENDER_PLACEHOLDER)).toHaveLength(2)
       fireEvent.click(screen.getAllByRole("button", { name: /Remove/i })[0])
-      expect(screen.getAllByPlaceholderText(/Enter email address/i)).toHaveLength(1)
+      expect(screen.getAllByPlaceholderText(SENDER_PLACEHOLDER)).toHaveLength(1)
     })
 
     it("disables action buttons while submitting", async () => {
@@ -169,7 +213,7 @@ describe("NewsletterDialog", () => {
 
       render(<NewsletterDialog isOpen={true} folderOptions={[]} onOpenChange={handleOpenChange} onSuccess={handleSuccess} />)
       fireEvent.change(screen.getByLabelText(/Newsletter Name/i), { target: { value: "Slow Submit" } })
-      fireEvent.change(screen.getByPlaceholderText(/Enter email address/i), { target: { value: "slow@example.com" } })
+      fireEvent.change(screen.getByPlaceholderText(SENDER_PLACEHOLDER), { target: { value: "slow@example.com" } })
 
       fireEvent.click(screen.getByRole("button", { name: /Register Newsletter/i }))
 
@@ -212,6 +256,9 @@ describe("NewsletterDialog", () => {
       const slugInput = screen.getByLabelText(/Custom URL/i)
       expect(nameInput).toHaveValue("Existing Newsletter")
       expect(slugInput).toHaveValue("existing-newsletter")
+      expect(screen.getByLabelText(/Tags/i)).toHaveValue("tech")
+      expect(screen.getByLabelText(/Subject Filter/i)).toHaveValue("Weekly")
+      expect(screen.getByLabelText(/List-ID Filter/i)).toHaveValue("news.example.com")
       expect(screen.getByDisplayValue("current@example.com")).toBeInTheDocument()
       expect(screen.getByLabelText(/Active \(check for new emails\)/i)).toBeChecked()
 
@@ -227,6 +274,9 @@ describe("NewsletterDialog", () => {
           search_folder: null,
           move_to_folder: null,
           extract_content: false,
+          tags: ["tech"],
+          subject_filter: "Weekly",
+          list_id_filter: "news.example.com",
         })
         expect(handleSuccess).toHaveBeenCalledTimes(1)
         expect(handleOpenChange).toHaveBeenCalledWith(false)
@@ -244,6 +294,37 @@ describe("NewsletterDialog", () => {
         />
       )
       expect(screen.getByLabelText(/Active \(check for new emails\)/i)).not.toBeChecked()
+    })
+
+    it("requires inline confirmation before calling rotateNewsletterId", async () => {
+      mockedApi.rotateNewsletterId.mockResolvedValueOnce({ ...mockNewsletter, id: "rotated-1" })
+
+      render(
+        <NewsletterDialog
+          newsletter={mockNewsletter}
+          isOpen={true}
+          folderOptions={["INBOX", "Archive"]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      fireEvent.click(screen.getByRole("button", { name: /Rotate Feed URL/i }))
+      expect(mockedApi.rotateNewsletterId).not.toHaveBeenCalled()
+      expect(screen.getByRole("button", { name: /Cancel Rotate/i })).toHaveFocus()
+
+      fireEvent.click(screen.getByRole("button", { name: /Cancel Rotate/i }))
+      expect(mockedApi.rotateNewsletterId).not.toHaveBeenCalled()
+
+      fireEvent.click(screen.getByRole("button", { name: /Rotate Feed URL/i }))
+      fireEvent.click(screen.getByRole("button", { name: /Confirm Rotate/i }))
+
+      await waitFor(() => {
+        expect(mockedApi.rotateNewsletterId).toHaveBeenCalledWith("1")
+        expect(mockedToast.success).toHaveBeenCalledWith("Feed URL rotated!")
+        expect(handleSuccess).toHaveBeenCalledTimes(1)
+        expect(handleOpenChange).toHaveBeenCalledWith(false)
+      })
     })
 
     it("requires inline confirmation before calling deleteNewsletter", async () => {

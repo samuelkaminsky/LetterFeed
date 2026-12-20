@@ -288,4 +288,20 @@ describe("SettingsDialog", () => {
       expect(screen.getByTestId("connection-status")).toHaveClass("text-red-600")
     })
   })
+
+  it("renders a Download Database Backup link pointing to /api/imap/backup", () => {
+    render(
+      <SettingsDialog
+        settings={mockSettings}
+        folderOptions={mockFolderOptions}
+        isOpen={true}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+
+    const backupLink = screen.getByRole("link", { name: /Download Database Backup/i })
+    expect(backupLink).toHaveAttribute("href", "/api/imap/backup")
+    expect(backupLink).toHaveAttribute("download")
+  })
 })

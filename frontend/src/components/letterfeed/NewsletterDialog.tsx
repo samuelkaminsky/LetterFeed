@@ -10,8 +10,14 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Plus } from "lucide-react"
-import { Newsletter, createNewsletter, updateNewsletter, deleteNewsletter } from "@/lib/api"
+import { Plus, RefreshCw } from "lucide-react"
+import {
+  Newsletter,
+  createNewsletter,
+  updateNewsletter,
+  deleteNewsletter,
+  rotateNewsletterId,
+} from "@/lib/api"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
   Select,
@@ -20,7 +26,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { isValidEmail } from "@/lib/utils"
+import { isToastedError, isValidEmail, normalizeTags } from "@/lib/utils"
 import { toast } from "sonner"
 
 interface NewsletterDialogProps {
@@ -42,6 +48,9 @@ const getInitialState = (newsletter: Newsletter | null | undefined) => {
       search_folder: newsletter.search_folder || "",
       move_to_folder: newsletter.move_to_folder || "",
       extract_content: newsletter.extract_content,
+      tags: newsletter.tags ? newsletter.tags.join(", ") : "",
+      subject_filter: newsletter.subject_filter || "",
+      list_id_filter: newsletter.list_id_filter || "",
     }
   }
   return {
@@ -52,6 +61,9 @@ const getInitialState = (newsletter: Newsletter | null | undefined) => {
     search_folder: "",
     move_to_folder: "",
     extract_content: false,
+    tags: "",
+    subject_filter: "",
+    list_id_filter: "",
   }
 }
 
@@ -67,7 +79,11 @@ export function NewsletterDialog({
   const [formData, setFormData] = useState(getInitialState(newsletter))
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
+  const [isConfirmingRotate, setIsConfirmingRotate] = useState(false)
+  const [isRotating, setIsRotating] = useState(false)
   const [touchedEmails, setTouchedEmails] = useState<boolean[]>([])
+
+  const isBusy = isSubmitting || isRotating
 
   // Reset the form whenever the dialog opens or the edited newsletter changes.
   // Done during render (React's "adjusting state on prop change" pattern)
@@ -78,7 +94,9 @@ export function NewsletterDialog({
     if (isOpen) {
       setFormData(getInitialState(newsletter))
       setIsConfirmingDelete(false)
+      setIsConfirmingRotate(false)
       setIsSubmitting(false)
+      setIsRotating(false)
       setTouchedEmails([])
     }
   }
@@ -153,6 +171,9 @@ export function NewsletterDialog({
       search_folder: formData.search_folder || null,
       move_to_folder: formData.move_to_folder || null,
       extract_content: formData.extract_content,
+      tags: normalizeTags(formData.tags.split(",")),
+      subject_filter: formData.subject_filter.trim() || null,
+      list_id_filter: formData.list_id_filter.trim() || null,
     }
 
     setIsSubmitting(true)
@@ -185,16 +206,35 @@ export function NewsletterDialog({
     }
   }
 
+  const handleRotateFeedUrl = async () => {
+    if (!isEditMode) return
+    setIsRotating(true)
+    try {
+      await rotateNewsletterId(newsletter.id)
+      toast.success("Feed URL rotated!")
+      setIsConfirmingRotate(false)
+      onOpenChange(false)
+      onSuccess()
+    } catch (error) {
+      console.error("Failed to rotate newsletter feed URL:", error)
+      if (!isToastedError(error)) {
+        toast.error(error instanceof Error ? error.message : "Failed to rotate feed URL.")
+      }
+    } finally {
+      setIsRotating(false)
+    }
+  }
+
   return (
     <Dialog
       open={isOpen}
       onOpenChange={(open) => {
-        if (!isSubmitting) {
+        if (!isBusy) {
           onOpenChange(open)
         }
       }}
     >
-      <DialogContent className="sm:max-w-[425px]">
+      <DialogContent className="sm:max-w-[460px] max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{isEditMode ? "Edit" : "Register New"} Newsletter</DialogTitle>
           <DialogDescription>
@@ -209,7 +249,7 @@ export function NewsletterDialog({
               value={formData.name}
               onChange={(e) => setFormData((prev) => ({ ...prev, name: e.target.value }))}
               placeholder="Enter newsletter name"
-              disabled={isSubmitting}
+              disabled={isBusy}
             />
           </div>
 
@@ -221,7 +261,7 @@ export function NewsletterDialog({
               onChange={(e) => setFormData((prev) => ({ ...prev, slug: e.target.value }))}
               placeholder="my-custom-url"
               aria-describedby={isAuthEnabled ? "slug-auth-note" : undefined}
-              disabled={isSubmitting}
+              disabled={isBusy}
             />
             {isAuthEnabled && (
               <p id="slug-auth-note" className="text-xs text-muted-foreground">
@@ -231,13 +271,24 @@ export function NewsletterDialog({
           </div>
 
           <div className="space-y-2">
+            <Label htmlFor="tags">Tags (comma-separated)</Label>
+            <Input
+              id="tags"
+              value={formData.tags}
+              onChange={(e) => setFormData((prev) => ({ ...prev, tags: e.target.value }))}
+              placeholder="tech, weekly"
+              disabled={isBusy}
+            />
+          </div>
+
+          <div className="space-y-2">
             <Label htmlFor="search_folder">Folder to Search</Label>
             <Select
               value={formData.search_folder || "None"}
               onValueChange={(value) =>
                 setFormData((prev) => ({ ...prev, search_folder: value === "None" ? "" : value }))
               }
-              disabled={isSubmitting}
+              disabled={isBusy}
             >
               <SelectTrigger id="search_folder">
                 <SelectValue placeholder="Select folder or leave empty" />
@@ -260,7 +311,7 @@ export function NewsletterDialog({
               onValueChange={(value) =>
                 setFormData((prev) => ({ ...prev, move_to_folder: value === "None" ? "" : value }))
               }
-              disabled={isSubmitting}
+              disabled={isBusy}
             >
               <SelectTrigger id="move_to_folder">
                 <SelectValue placeholder="Select folder or leave empty" />
@@ -290,11 +341,11 @@ export function NewsletterDialog({
                       value={email}
                       onChange={(e) => handleEmailChange(index, e.target.value)}
                       onBlur={() => handleEmailBlur(index)}
-                      placeholder="Enter email address"
-                      type="email"
+                      placeholder="newsletter@example.com or *@example.com"
+                      type="text"
                       aria-invalid={showEmailError}
                       aria-describedby={showEmailError ? errorId : undefined}
-                      disabled={isSubmitting}
+                      disabled={isBusy}
                     />
                     {formData.emails.length > 1 && (
                       <Button
@@ -302,7 +353,7 @@ export function NewsletterDialog({
                         variant="outline"
                         size="sm"
                         onClick={() => handleRemoveEmail(index)}
-                        disabled={isSubmitting}
+                        disabled={isBusy}
                       >
                         Remove
                       </Button>
@@ -310,7 +361,7 @@ export function NewsletterDialog({
                   </div>
                   {showEmailError && (
                     <p id={errorId} className="text-xs text-destructive">
-                      Enter a valid email address (for example, newsletter@example.com).
+                      Enter a valid email address or wildcard pattern (for example, newsletter@example.com or *@example.com).
                     </p>
                   )}
                 </div>
@@ -322,11 +373,33 @@ export function NewsletterDialog({
               size="sm"
               onClick={handleAddEmail}
               className="w-full bg-transparent"
-              disabled={isSubmitting}
+              disabled={isBusy}
             >
               <Plus className="w-4 h-4 mr-2" />
               Add Another Email
             </Button>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="subject_filter">Subject Filter (optional)</Label>
+            <Input
+              id="subject_filter"
+              value={formData.subject_filter}
+              onChange={(e) => setFormData((prev) => ({ ...prev, subject_filter: e.target.value }))}
+              placeholder="e.g. Weekly Digest"
+              disabled={isBusy}
+            />
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="list_id_filter">List-ID Filter (optional)</Label>
+            <Input
+              id="list_id_filter"
+              value={formData.list_id_filter}
+              onChange={(e) => setFormData((prev) => ({ ...prev, list_id_filter: e.target.value }))}
+              placeholder="e.g. news.example.com"
+              disabled={isBusy}
+            />
           </div>
 
           <div className="flex items-center space-x-2">
@@ -336,7 +409,7 @@ export function NewsletterDialog({
               onCheckedChange={(checked) =>
                 setFormData((prev) => ({ ...prev, is_active: !!checked }))
               }
-              disabled={isSubmitting}
+              disabled={isBusy}
             />
             <Label htmlFor="is-active">Active (check for new emails)</Label>
           </div>
@@ -348,10 +421,59 @@ export function NewsletterDialog({
               onCheckedChange={(checked) =>
                 setFormData((prev) => ({ ...prev, extract_content: !!checked }))
               }
-              disabled={isSubmitting}
+              disabled={isBusy}
             />
             <Label htmlFor="extract-content">Extract main content from emails</Label>
           </div>
+
+          {isEditMode && (
+            <div className="space-y-2 border-t border-border pt-3">
+              {isConfirmingRotate ? (
+                <div className="flex flex-col gap-2">
+                  <span className="text-xs font-medium text-destructive" role="status">
+                    Rotate feed URL for &ldquo;{newsletter.name}&rdquo;? The old link will stop working.
+                  </span>
+                  <div className="flex gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setIsConfirmingRotate(false)}
+                      disabled={isBusy}
+                      autoFocus
+                    >
+                      Cancel Rotate
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="sm"
+                      onClick={handleRotateFeedUrl}
+                      disabled={isBusy}
+                    >
+                      {isRotating ? "Rotating..." : "Confirm Rotate"}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-muted-foreground">
+                    Regenerate the secret feed URL ID.
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setIsConfirmingRotate(true)}
+                    disabled={isBusy}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
+                    Rotate Feed URL
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
         <DialogFooter className={isEditMode ? "sm:justify-between" : ""}>
           {isEditMode && !isConfirmingDelete && (
@@ -359,7 +481,7 @@ export function NewsletterDialog({
               type="button"
               variant="destructive"
               onClick={() => setIsConfirmingDelete(true)}
-              disabled={isSubmitting}
+              disabled={isBusy}
             >
               Delete Newsletter
             </Button>
@@ -374,7 +496,7 @@ export function NewsletterDialog({
                   type="button"
                   variant="outline"
                   onClick={() => setIsConfirmingDelete(false)}
-                  disabled={isSubmitting}
+                  disabled={isBusy}
                   autoFocus
                 >
                   Cancel Confirm
@@ -383,7 +505,7 @@ export function NewsletterDialog({
                   type="button"
                   variant="destructive"
                   onClick={handleDelete}
-                  disabled={isSubmitting}
+                  disabled={isBusy}
                 >
                   {isSubmitting ? "Deleting..." : "Confirm Delete"}
                 </Button>
@@ -395,11 +517,11 @@ export function NewsletterDialog({
                 type="button"
                 variant="outline"
                 onClick={() => onOpenChange(false)}
-                disabled={isSubmitting}
+                disabled={isBusy}
               >
                 Cancel
               </Button>
-              <Button type="button" onClick={handleSubmit} disabled={isSubmitting}>
+              <Button type="button" onClick={handleSubmit} disabled={isBusy}>
                 {isSubmitting
                   ? isEditMode
                     ? "Saving..."

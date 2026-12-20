@@ -290,3 +290,170 @@ def test_feed_cache_deleted_on_newsletter_delete(
         db_session.query(FeedCache).filter(FeedCache.feed_id == newsletter_id).count()
         == 0
     )
+
+
+def test_metadata_version_persists_across_simulated_restart(
+    client: TestClient, db_session: Session
+):
+    """Reloading metadata_version from DB after restart yields the same ETag and DB cache hit."""
+    import secrets
+
+    from app.crud import entries as entries_crud
+    from app.crud.feed_cache import _feed_gzip_cache, _feed_memory_cache
+    from app.crud.newsletters import clear_identity_cache
+    from app.crud.settings import create_initial_settings
+    from app.models.settings import Settings as SettingsModel
+
+    create_initial_settings(db_session)
+
+    create_response = client.post(
+        "/newsletters",
+        json={
+            "name": "Restart Cache NL",
+            "sender_emails": [f"restart_{uuid.uuid4()}@example.com"],
+        },
+    )
+    newsletter_id = create_response.json()["id"]
+    client.post(
+        f"/newsletters/{newsletter_id}/entries",
+        json={
+            "subject": "Persisted Entry",
+            "body": "<p>Content</p>",
+            "message_id": f"<entry_{uuid.uuid4()}@test.com>",
+        },
+    )
+
+    first_res = client.get(f"/feeds/{newsletter_id}")
+    assert first_res.status_code == 200
+    original_etag = first_res.headers["ETag"]
+
+    # Mutate DB cache row so serving it proves a FeedCache DB hit rather than regeneration.
+    cache_record = (
+        db_session.query(FeedCache).filter(FeedCache.feed_id == newsletter_id).first()
+    )
+    assert cache_record is not None
+    assert cache_record.etag == original_etag
+    sentinel = "<feed><title>DB Cache After Restart</title></feed>"
+    cache_record.content = sentinel
+    db_session.commit()
+
+    # Simulate process restart: wipe in-memory caches and scramble in-memory metadata version.
+    _feed_memory_cache.clear()
+    _feed_gzip_cache.clear()
+    entries_crud.clear_latest_timestamp_cache()
+    clear_identity_cache()
+    entries_crud._metadata_version = secrets.token_hex(8)
+
+    loaded = entries_crud.init_metadata_version_from_db(db_session)
+    db_settings = db_session.query(SettingsModel).first()
+    assert db_settings is not None
+    assert loaded == db_settings.metadata_version
+
+    second_res = client.get(f"/feeds/{newsletter_id}")
+    assert second_res.status_code == 200
+    assert second_res.headers["ETag"] == original_etag
+    assert second_res.text == sentinel
+
+
+def test_init_metadata_version_generates_when_absent(db_session: Session):
+    """init_metadata_version_from_db generates and persists a token when missing in DB."""
+    from app.crud.entries import get_metadata_version, init_metadata_version_from_db
+    from app.crud.settings import create_initial_settings
+    from app.models.settings import Settings as SettingsModel
+
+    create_initial_settings(db_session)
+    db_settings = db_session.query(SettingsModel).first()
+    assert db_settings is not None
+    db_settings.metadata_version = None
+    db_session.commit()
+
+    generated = init_metadata_version_from_db(db_session)
+    assert generated
+    assert get_metadata_version() == generated
+    db_session.refresh(db_settings)
+    assert db_settings.metadata_version == generated
+
+
+def test_lifespan_calls_init_metadata_version_from_db(db_session: Session):
+    """FastAPI lifespan initializes metadata_version from DB right after create_initial_settings."""
+    import secrets
+
+    from app.crud import entries as entries_crud
+    from app.crud.settings import create_initial_settings
+    from app.main import app
+    from app.models.settings import Settings as SettingsModel
+
+    create_initial_settings(db_session)
+    db_settings = db_session.query(SettingsModel).first()
+    assert db_settings is not None
+    persisted_version = db_settings.metadata_version
+    assert persisted_version is not None
+
+    entries_crud._metadata_version = secrets.token_hex(8)
+    assert entries_crud.get_metadata_version() != persisted_version
+
+    with patch("app.main.start_scheduler_with_interval"):
+        with TestClient(app):
+            assert entries_crud.get_metadata_version() == persisted_version
+
+
+def test_delete_cached_feed_and_rotate_clear_all_formats(
+    client: TestClient, db_session: Session
+):
+    """delete_cached_feed and rotate_newsletter_id clear Atom, RSS, and JSON caches."""
+    from app.crud.feed_cache import (
+        _feed_gzip_cache,
+        _feed_memory_cache,
+        delete_cached_feed,
+        feed_cache_keys,
+        set_cached_feed,
+    )
+    from app.crud.newsletters import rotate_newsletter_id
+
+    create_res = client.post(
+        "/newsletters",
+        json={
+            "name": "Multi Format NL",
+            "slug": "multi-format-nl",
+            "sender_emails": [f"mf_{uuid.uuid4()}@example.com"],
+        },
+    )
+    nl_id = create_res.json()["id"]
+    client.post(
+        f"/newsletters/{nl_id}/entries",
+        json={
+            "subject": "Entry",
+            "body": "<p>Body</p>",
+            "message_id": f"<mf_{uuid.uuid4()}@test.com>",
+        },
+    )
+
+    for fmt in ("atom", "rss", "json"):
+        url = f"/feeds/{nl_id}" if fmt == "atom" else f"/feeds/{nl_id}?format={fmt}"
+        resp = client.get(url, headers={"Accept-Encoding": "gzip"})
+        assert resp.status_code == 200
+
+    keys = feed_cache_keys(nl_id)
+    for key in keys:
+        assert key in _feed_memory_cache
+        assert key in _feed_gzip_cache
+        assert db_session.query(FeedCache).filter(FeedCache.feed_id == key).count() == 1
+
+    delete_cached_feed(db_session, nl_id)
+    for key in keys:
+        assert key not in _feed_memory_cache
+        assert key not in _feed_gzip_cache
+        assert db_session.query(FeedCache).filter(FeedCache.feed_id == key).count() == 0
+
+    # Repopulate all 3 formats (DB + memory + gzip) and verify rotate_newsletter_id clears all 3.
+    for key in keys:
+        set_cached_feed(db_session, key, '"etag"', f"<content-{key}/>")
+        _feed_gzip_cache[key] = ('"etag"', b"gzip")
+
+    rotated = rotate_newsletter_id(db_session, nl_id)
+    assert rotated is not None
+    assert rotated.id != nl_id
+    for key in keys:
+        assert key not in _feed_memory_cache
+        assert key not in _feed_gzip_cache
+        assert db_session.query(FeedCache).filter(FeedCache.feed_id == key).count() == 0

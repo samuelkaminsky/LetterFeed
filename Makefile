@@ -71,7 +71,7 @@ lint: lint-backend lint-frontend ## Lint all code
 .PHONY: lint-backend
 lint-backend:
 	@echo ">>> Linting backend code..."
-	@cd backend && uv run ruff check . && uv run ruff format --check .
+	@cd backend && uv run ruff check . && uv run ruff format --check . && uv run mypy app
 
 .PHONY: lint-frontend
 lint-frontend:

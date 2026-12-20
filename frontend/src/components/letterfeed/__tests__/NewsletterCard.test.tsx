@@ -72,4 +72,43 @@ describe("NewsletterCard", () => {
 
     expect(screen.getByText("1 entry")).toBeInTheDocument()
   })
+
+  it("renders tags, last_received_at, quick Pause/Resume button, and Entries button", () => {
+    const handleToggleActive = jest.fn()
+    const handleViewEntries = jest.fn()
+    const enriched: Newsletter = {
+      ...mockNewsletter,
+      tags: ["tech", "weekly"],
+      last_received_at: "2026-12-18T14:30:00Z",
+    }
+
+    const { rerender } = render(
+      <NewsletterCard
+        newsletter={enriched}
+        onEdit={jest.fn()}
+        onToggleActive={handleToggleActive}
+        onViewEntries={handleViewEntries}
+      />
+    )
+
+    expect(screen.getByText("tech")).toBeInTheDocument()
+    expect(screen.getByText("weekly")).toBeInTheDocument()
+    expect(screen.getByText(/Last:/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole("button", { name: /Pause Newsletter/i }))
+    expect(handleToggleActive).toHaveBeenCalledWith(enriched)
+
+    fireEvent.click(screen.getByRole("button", { name: /Entries/i }))
+    expect(handleViewEntries).toHaveBeenCalledWith(enriched)
+
+    const paused = { ...enriched, is_active: false }
+    rerender(
+      <NewsletterCard
+        newsletter={paused}
+        onEdit={jest.fn()}
+        onToggleActive={handleToggleActive}
+      />
+    )
+    expect(screen.getByRole("button", { name: /Resume Newsletter/i })).toBeInTheDocument()
+  })
 })

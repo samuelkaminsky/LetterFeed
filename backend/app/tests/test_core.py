@@ -118,7 +118,13 @@ def test_process_emails(mock_imap, db_session: Session):
     mock_mail.copy.return_value = ("OK", [b"[COPYUID ...]"])
 
     # Mock email content
-    mock_msg_bytes = b"From: newsletter@example.com\nSubject: Test Subject\nMessage-ID: <test@test.com>\n\n<p>Test Body</p>"
+    mock_msg_bytes = (
+        b"From: newsletter@example.com\n"
+        b"Subject: Test Subject\n"
+        b"Message-ID: <test@test.com>\n"
+        b"Content-Type: text/html; charset=utf-8\n\n"
+        b"<p>Test Body</p>"
+    )
     mock_mail.fetch.return_value = ("OK", [(None, mock_msg_bytes)])
 
     process_emails(db_session)
@@ -131,12 +137,12 @@ def test_process_emails(mock_imap, db_session: Session):
     mock_mail.select.assert_called_once_with('"INBOX"')
     mock_mail.search.assert_called_once_with(None, "(UNSEEN)")
     assert mock_mail.fetch.call_args_list == [
-        call(b"1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"),
-        call(b"1", "(BODY.PEEK[])"),
+        call("1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT DATE LIST-ID)])"),
+        call("1", "(BODY.PEEK[])"),
     ]
-    mock_mail.store.assert_any_call(b"1", "+FLAGS", "\\Seen")
-    mock_mail.copy.assert_called_once_with(b"1", '"Processed"')
-    mock_mail.store.assert_any_call(b"1", "+FLAGS", "\\Deleted")
+    mock_mail.store.assert_any_call("1", "+FLAGS", "\\Seen")
+    mock_mail.copy.assert_called_once_with("1", '"Processed"')
+    mock_mail.store.assert_any_call("1", "+FLAGS", "\\Deleted")
     mock_mail.expunge.assert_called_once()
     mock_mail.logout.assert_called_once()
 
@@ -311,7 +317,7 @@ def test_process_emails_avoids_duplicates(mock_imap, db_session: Session):
 
     # Verify that no new entry was created and only headers were fetched
     mock_mail.fetch.assert_called_once_with(
-        b"1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT)])"
+        "1", "(BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID SUBJECT DATE LIST-ID)])"
     )
     from app.crud.entries import get_entries_by_newsletter
 
@@ -380,7 +386,7 @@ def test_process_emails_quotes_folder_names_with_spaces(mock_imap, db_session: S
     process_emails(db_session)
 
     mock_mail.select.assert_called_once_with('"Newsletters In"')
-    mock_mail.copy.assert_called_once_with(b"1", '"Newsletter Archive"')
+    mock_mail.copy.assert_called_once_with("1", '"Newsletter Archive"')
 
 
 @patch("app.services.email_processor.imaplib.IMAP4_SSL")

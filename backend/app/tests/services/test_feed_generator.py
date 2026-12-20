@@ -47,3 +47,30 @@ def test_generate_master_feed_respects_limit(mock_settings, mock_db_session):
             mock_fg, mock_entries, is_master_feed=True
         )
         assert result == "fake_atom_string"
+
+
+@patch("app.services.feed_generator.settings")
+def test_generate_master_feed_rss_dispatches_to_rss_str(mock_settings, mock_db_session):
+    """Test that feed_format='rss' renders via FeedGenerator.rss_str."""
+    mock_settings.master_feed_limit = 5
+    mock_settings.app_base_url = "https://feeds.example.com"
+
+    with (
+        patch("app.services.feed_generator.get_all_entries", return_value=[]),
+        patch(
+            "app.services.feed_generator._create_feed_generator"
+        ) as mock_create_feed_generator,
+        patch("app.services.feed_generator._add_entries_to_feed"),
+    ):
+        mock_fg = MagicMock(spec=FeedGenerator)
+        mock_create_feed_generator.return_value = mock_fg
+        mock_fg.rss_str.return_value = b"<rss/>"
+
+        result = generate_master_feed(mock_db_session, feed_format="rss")
+
+        mock_fg.rss_str.assert_called_once_with(pretty=False)
+        assert result == b"<rss/>"
+        assert (
+            mock_create_feed_generator.call_args.kwargs["feed_url"]
+            == "https://feeds.example.com/api/feeds/all?format=rss"
+        )

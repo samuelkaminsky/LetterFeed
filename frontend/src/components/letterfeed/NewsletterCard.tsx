@@ -4,25 +4,31 @@ import { useState } from "react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Rss, Mail, ExternalLink, Edit, Copy, Check } from "lucide-react"
+import { Rss, Mail, ExternalLink, Edit, Copy, Check, Pause, Play, FileText } from "lucide-react"
 import { Newsletter, getFeedUrl } from "@/lib/api"
+import { formatDateTime, normalizeTags } from "@/lib/utils"
 import { toast } from "sonner"
 import { toAbsoluteUrl, useOrigin } from "@/hooks/useOrigin"
 
 interface NewsletterCardProps {
   newsletter: Newsletter
   onEdit: (newsletter: Newsletter) => void
+  onToggleActive?: (newsletter: Newsletter) => void
+  onViewEntries?: (newsletter: Newsletter) => void
   isAuthEnabled?: boolean
 }
 
 export function NewsletterCard({
   newsletter,
   onEdit,
+  onToggleActive,
+  onViewEntries,
   isAuthEnabled = true,
 }: NewsletterCardProps) {
   const feedUrl = getFeedUrl(newsletter, isAuthEnabled)
   const absoluteUrl = toAbsoluteUrl(feedUrl, useOrigin())
   const [copied, setCopied] = useState(false)
+  const tags = normalizeTags(newsletter.tags)
 
   const handleCopy = async () => {
     try {
@@ -39,11 +45,11 @@ export function NewsletterCard({
   return (
     <Card className="hover:shadow-md transition-shadow flex flex-col">
       <CardHeader>
-        <div className="flex justify-between items-start">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <Rss className="w-5 h-5 text-orange-500" />
-              {newsletter.name}
+        <div className="flex justify-between items-start gap-2">
+          <div className="min-w-0">
+            <CardTitle className="flex flex-wrap items-center gap-2">
+              <Rss className="w-5 h-5 text-orange-500 shrink-0" />
+              <span className="break-words">{newsletter.name}</span>
               {!newsletter.is_active && (
                 <Badge variant="outline" className="text-muted-foreground">
                   Paused
@@ -52,14 +58,44 @@ export function NewsletterCard({
             </CardTitle>
             <CardDescription>
               {newsletter.entries_count} entr{newsletter.entries_count !== 1 ? "ies" : "y"}
+              {newsletter.last_received_at && (
+                <> &middot; Last: {formatDateTime(newsletter.last_received_at)}</>
+              )}
             </CardDescription>
           </div>
-          <Button variant="ghost" size="icon" onClick={() => onEdit(newsletter)} aria-label="Edit Newsletter">
-            <Edit className="w-4 h-4" />
-          </Button>
+          <div className="flex items-center gap-1 shrink-0">
+            {onToggleActive && (
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => onToggleActive(newsletter)}
+                aria-label={newsletter.is_active ? "Pause Newsletter" : "Resume Newsletter"}
+                title={newsletter.is_active ? "Pause Newsletter" : "Resume Newsletter"}
+              >
+                {newsletter.is_active ? (
+                  <Pause className="w-4 h-4" />
+                ) : (
+                  <Play className="w-4 h-4" />
+                )}
+              </Button>
+            )}
+            <Button variant="ghost" size="icon" onClick={() => onEdit(newsletter)} aria-label="Edit Newsletter">
+              <Edit className="w-4 h-4" />
+            </Button>
+          </div>
         </div>
       </CardHeader>
-      <CardContent className="space-y-4 flex-grow">
+      <CardContent className="space-y-4 flex-grow flex flex-col">
+        {tags.length > 0 && (
+          <div className="flex flex-wrap gap-1" aria-label="Tags">
+            {tags.map((tag) => (
+              <Badge key={tag} variant="outline" className="text-[11px]">
+                {tag}
+              </Badge>
+            ))}
+          </div>
+        )}
+
         <div>
           <h4 className="text-sm font-medium text-foreground mb-2 flex items-center gap-1">
             <Mail className="w-4 h-4" />
@@ -108,6 +144,20 @@ export function NewsletterCard({
             </div>
           </div>
         </div>
+
+        {onViewEntries && (
+          <div className="mt-auto pt-1 flex justify-end">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => onViewEntries(newsletter)}
+              className="h-8 text-xs"
+            >
+              <FileText className="w-3.5 h-3.5 mr-1.5" />
+              Entries
+            </Button>
+          </div>
+        )}
       </CardContent>
     </Card>
   )

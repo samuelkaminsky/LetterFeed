@@ -2,10 +2,36 @@ import { toast } from "sonner";
 
 const API_BASE_URL = '/api';
 
+export type FeedFormat = "atom" | "rss" | "json";
+
 export interface Sender {
     id: string;
     email: string;
     newsletter_id: string;
+}
+
+export interface Entry {
+    id: string;
+    newsletter_id: string;
+    subject: string;
+    body: string;
+    message_id: string;
+    received_at: string;
+}
+
+export interface SyncStatus {
+    is_running: boolean;
+    last_run_at: string | null;
+    last_success_at: string | null;
+    last_status: "idle" | "running" | "success" | "error";
+    last_error: string | null;
+    last_emails_processed: number;
+    next_run_at: string | null;
+}
+
+export interface PreviewExtractResponse {
+    raw_sanitized: string;
+    extracted: string;
 }
 
 export interface Newsletter {
@@ -18,6 +44,10 @@ export interface Newsletter {
   extract_content: boolean
   senders: { id: string; email: string }[]
   entries_count: number
+  tags?: string[]
+  subject_filter?: string | null
+  list_id_filter?: string | null
+  last_received_at?: string | null
 }
 
 export interface NewsletterCreate {
@@ -28,6 +58,9 @@ export interface NewsletterCreate {
     search_folder?: string | null;
     move_to_folder?: string | null;
     extract_content: boolean;
+    tags?: string[];
+    subject_filter?: string | null;
+    list_id_filter?: string | null;
 }
 
 export interface NewsletterUpdate {
@@ -38,6 +71,9 @@ export interface NewsletterUpdate {
     search_folder?: string | null;
     move_to_folder?: string | null;
     extract_content: boolean;
+    tags?: string[];
+    subject_filter?: string | null;
+    list_id_filter?: string | null;
 }
 
 export interface Settings {
@@ -71,6 +107,36 @@ export interface SettingsCreate {
 interface FetcherConfig {
     returnEmptyArrayOnFailure?: boolean;
     suppressToast?: boolean;
+}
+
+const AUTH_EXEMPT_PATHS = ["/auth/login", "/auth/status", "/auth/verify"];
+
+let unauthorizedHandler: (() => void) | null = null;
+let handlingUnauthorized = false;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+    unauthorizedHandler = handler;
+    handlingUnauthorized = false;
+}
+
+function isAuthExemptUrl(url: string): boolean {
+    return AUTH_EXEMPT_PATHS.some((path) => {
+        const fullPath = `${API_BASE_URL}${path}`;
+        return url === fullPath || url.startsWith(`${fullPath}?`);
+    });
+}
+
+function isLoginUrl(url: string): boolean {
+    const loginPath = `${API_BASE_URL}/auth/login`;
+    return url === loginPath || url.startsWith(`${loginPath}?`);
+}
+
+function appendFormatParam(url: string, format: FeedFormat = "atom"): string {
+    if (format === "atom") {
+        return url;
+    }
+    const separator = url.includes("?") ? "&" : "?";
+    return `${url}${separator}format=${format}`;
 }
 
 function extractErrorDetail(errorData: unknown): string | null {
@@ -127,6 +193,20 @@ async function fetcher<T>(
                 // ignore error if response is not JSON
             }
 
+            if (response.status === 401 && !isAuthExemptUrl(url) && unauthorizedHandler) {
+                const isFirstUnauthorized = !handlingUnauthorized;
+                if (isFirstUnauthorized) {
+                    handlingUnauthorized = true;
+                    unauthorizedHandler();
+                    if (!suppressToast) {
+                        toast.error("Session expired. Please log in again.");
+                    }
+                }
+                const error = new Error(errorText);
+                Object.assign(error, { toasted: true });
+                throw error;
+            }
+
             if (!suppressToast) {
                 toast.error(errorText);
             }
@@ -138,6 +218,9 @@ async function fetcher<T>(
                 Object.assign(error, { toasted: true });
             }
             throw error;
+        }
+        if (isLoginUrl(url)) {
+            handlingUnauthorized = false;
         }
         // For login or delete, we might not have a body
         if (response.status === 204) {
@@ -223,6 +306,47 @@ export async function deleteNewsletter(id: string): Promise<void> {
     }, "Failed to delete newsletter");
 }
 
+export async function rotateNewsletterId(id: string): Promise<Newsletter> {
+    return fetcher<Newsletter>(`${API_BASE_URL}/newsletters/${encodeURIComponent(id)}/rotate-id`, {
+        method: 'POST',
+    }, "Failed to rotate newsletter feed URL");
+}
+
+export async function getNewsletterEntries(
+    id: string,
+    skip: number = 0,
+    limit: number = 20
+): Promise<Entry[]> {
+    return fetcher<Entry[]>(
+        `${API_BASE_URL}/newsletters/${encodeURIComponent(id)}/entries?skip=${skip}&limit=${limit}`,
+        {},
+        "Failed to fetch newsletter entries"
+    );
+}
+
+export async function deleteNewsletterEntry(
+    newsletterId: string,
+    entryId: string
+): Promise<{ deleted: boolean; id: string }> {
+    return fetcher<{ deleted: boolean; id: string }>(
+        `${API_BASE_URL}/newsletters/${encodeURIComponent(newsletterId)}/entries/${encodeURIComponent(entryId)}`,
+        {
+            method: 'DELETE',
+        },
+        "Failed to delete entry"
+    );
+}
+
+export async function previewExtractHtml(html: string): Promise<PreviewExtractResponse> {
+    return fetcher<PreviewExtractResponse>(`${API_BASE_URL}/newsletters/preview-extract`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ html }),
+    }, "Failed to preview content extraction");
+}
+
 export async function getSettings(): Promise<Settings> {
     return fetcher<Settings>(`${API_BASE_URL}/imap/settings`, {}, "Failed to fetch settings");
 }
@@ -265,22 +389,61 @@ export async function testImapConnection(
     );
 }
 
-export async function processEmails(): Promise<{ message: string }> {
-    return fetcher<{ message: string }>(`${API_BASE_URL}/imap/process`, {
+export async function processEmails(): Promise<{ message: string; status?: string }> {
+    return fetcher<{ message: string; status?: string }>(`${API_BASE_URL}/imap/process`, {
         method: 'POST',
     }, "Failed to process emails");
 }
 
-export function getFeedUrl(newsletter: Newsletter, isAuthEnabled: boolean = true): string {
-    if (!isAuthEnabled && newsletter.slug) {
-        return `${API_BASE_URL}/feeds/${newsletter.slug}`;
-    }
-    return `${API_BASE_URL}/feeds/${newsletter.id}`;
+export async function getSyncStatus(): Promise<SyncStatus> {
+    return fetcher<SyncStatus>(
+        `${API_BASE_URL}/imap/status`,
+        {},
+        "Failed to fetch sync status",
+        { suppressToast: true }
+    );
 }
 
-export function getMasterFeedUrl(masterFeedToken?: string | null): string {
-    if (masterFeedToken) {
-        return `${API_BASE_URL}/feeds/all?token=${masterFeedToken}`;
-    }
-    return `${API_BASE_URL}/feeds/all`;
+export async function rotateMasterFeedToken(): Promise<{ master_feed_token: string }> {
+    return fetcher<{ master_feed_token: string }>(`${API_BASE_URL}/imap/master-feed-token/rotate`, {
+        method: 'POST',
+    }, "Failed to rotate master feed token");
+}
+
+export function getBackupDownloadUrl(): string {
+    return `${API_BASE_URL}/imap/backup`;
+}
+
+export function getFeedUrl(
+    newsletter: Newsletter,
+    isAuthEnabled: boolean = true,
+    format: FeedFormat = "atom"
+): string {
+    const baseUrl =
+        !isAuthEnabled && newsletter.slug
+            ? `${API_BASE_URL}/feeds/${newsletter.slug}`
+            : `${API_BASE_URL}/feeds/${newsletter.id}`;
+    return appendFormatParam(baseUrl, format);
+}
+
+export function getMasterFeedUrl(
+    masterFeedToken?: string | null,
+    format: FeedFormat = "atom"
+): string {
+    const baseUrl = masterFeedToken
+        ? `${API_BASE_URL}/feeds/all?token=${masterFeedToken}`
+        : `${API_BASE_URL}/feeds/all`;
+    return appendFormatParam(baseUrl, format);
+}
+
+export function getTagFeedUrl(
+    tag: string,
+    masterFeedToken?: string | null,
+    format: FeedFormat = "atom"
+): string {
+    const encodedTag = encodeURIComponent(tag);
+    const baseUrl = masterFeedToken
+        ? `${API_BASE_URL}/feeds/tag/${encodedTag}?token=${encodeURIComponent(masterFeedToken)}`
+        : `${API_BASE_URL}/feeds/tag/${encodedTag}`;
+    return appendFormatParam(baseUrl, format);
 }

@@ -1,0 +1,373 @@
+"use client"
+
+import { useEffect, useState } from "react"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { Button } from "@/components/ui/button"
+import { Badge } from "@/components/ui/badge"
+import { Loader2, Sparkles, Trash2 } from "lucide-react"
+import {
+  deleteNewsletterEntry,
+  getNewsletterEntries,
+  previewExtractHtml,
+  type Entry,
+  type Newsletter,
+  type PreviewExtractResponse,
+} from "@/lib/api"
+import { formatDateTime, isToastedError } from "@/lib/utils"
+import { toast } from "sonner"
+
+const PAGE_SIZE = 20
+
+type PreviewMode = "raw_sanitized" | "extracted"
+
+interface EntriesDialogProps {
+  newsletter: Newsletter | null
+  isOpen: boolean
+  onOpenChange: (isOpen: boolean) => void
+  onEntryDeleted?: () => void
+}
+
+export function EntriesDialog({
+  newsletter,
+  isOpen,
+  onOpenChange,
+  onEntryDeleted,
+}: EntriesDialogProps) {
+  const [entries, setEntries] = useState<Entry[]>([])
+  const [isLoading, setIsLoading] = useState(false)
+  const [isLoadingMore, setIsLoadingMore] = useState(false)
+  const [hasMore, setHasMore] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)
+  const [previewCache, setPreviewCache] = useState<Record<string, PreviewExtractResponse>>({})
+  const [previewMode, setPreviewMode] = useState<PreviewMode>("extracted")
+  const [isExtracting, setIsExtracting] = useState(false)
+  const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
+  const [isDeleting, setIsDeleting] = useState(false)
+
+  const newsletterId = newsletter?.id ?? null
+
+  // Reset dialog state when opening or switching newsletters (adjusting state on prop change).
+  const [prevProps, setPrevProps] = useState({ isOpen, newsletterId })
+  if (prevProps.isOpen !== isOpen || prevProps.newsletterId !== newsletterId) {
+    setPrevProps({ isOpen, newsletterId })
+    if (isOpen && newsletterId) {
+      setEntries([])
+      setIsLoading(true)
+      setIsLoadingMore(false)
+      setHasMore(false)
+      setLoadError(null)
+      setSelectedEntryId(null)
+      setPreviewCache({})
+      setPreviewMode("extracted")
+      setIsExtracting(false)
+      setIsConfirmingDelete(false)
+      setIsDeleting(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!isOpen || !newsletterId) {
+      return
+    }
+    let active = true
+    getNewsletterEntries(newsletterId, 0, PAGE_SIZE)
+      .then((data) => {
+        if (!active) return
+        setEntries(data)
+        setHasMore(data.length === PAGE_SIZE)
+        setSelectedEntryId(data[0]?.id ?? null)
+      })
+      .catch((error: unknown) => {
+        if (!active) return
+        setLoadError(error instanceof Error ? error.message : "Failed to load entries.")
+      })
+      .finally(() => {
+        if (active) {
+          setIsLoading(false)
+        }
+      })
+    return () => {
+      active = false
+    }
+  }, [isOpen, newsletterId])
+
+  const selectedEntry = entries.find((entry) => entry.id === selectedEntryId) ?? entries[0] ?? null
+  const currentPreview = selectedEntry ? previewCache[selectedEntry.id] : undefined
+
+  const previewHtml = selectedEntry
+    ? currentPreview
+      ? previewMode === "extracted"
+        ? currentPreview.extracted
+        : currentPreview.raw_sanitized
+      : selectedEntry.body
+    : ""
+
+  const previewModeLabel = currentPreview
+    ? previewMode === "extracted"
+      ? "Extracted (Readability)"
+      : "Raw (Sanitized)"
+    : "Original HTML"
+
+  const handleSelectEntry = (entryId: string) => {
+    setSelectedEntryId(entryId)
+    setIsConfirmingDelete(false)
+  }
+
+  const handleLoadMore = async () => {
+    if (!newsletterId || isLoadingMore) return
+    setIsLoadingMore(true)
+    try {
+      const more = await getNewsletterEntries(newsletterId, entries.length, PAGE_SIZE)
+      setEntries((prev) => {
+        const existingIds = new Set(prev.map((item) => item.id))
+        const deduped = more.filter((item) => !existingIds.has(item.id))
+        return [...prev, ...deduped]
+      })
+      setHasMore(more.length === PAGE_SIZE)
+    } catch (error) {
+      console.error("Failed to load more entries:", error)
+    } finally {
+      setIsLoadingMore(false)
+    }
+  }
+
+  const handleTestReadability = async () => {
+    if (!selectedEntry) return
+    if (previewCache[selectedEntry.id]) {
+      setPreviewMode((prev) => (prev === "extracted" ? "raw_sanitized" : "extracted"))
+      return
+    }
+    setIsExtracting(true)
+    try {
+      const result = await previewExtractHtml(selectedEntry.body)
+      setPreviewCache((prev) => ({
+        ...prev,
+        [selectedEntry.id]: result,
+      }))
+      setPreviewMode("extracted")
+    } catch (error) {
+      console.error("Failed to preview readability extraction:", error)
+      if (!isToastedError(error)) {
+        toast.error(error instanceof Error ? error.message : "Failed to preview extraction.")
+      }
+    } finally {
+      setIsExtracting(false)
+    }
+  }
+
+  const handleDeleteEntry = async () => {
+    if (!newsletterId || !selectedEntry) return
+    setIsDeleting(true)
+    try {
+      await deleteNewsletterEntry(newsletterId, selectedEntry.id)
+      const remaining = entries.filter((entry) => entry.id !== selectedEntry.id)
+      setEntries(remaining)
+      setSelectedEntryId(remaining[0]?.id ?? null)
+      setIsConfirmingDelete(false)
+      toast.success("Entry deleted.")
+      onEntryDeleted?.()
+    } catch (error) {
+      console.error("Failed to delete entry:", error)
+      if (!isToastedError(error)) {
+        toast.error(error instanceof Error ? error.message : "Failed to delete entry.")
+      }
+    } finally {
+      setIsDeleting(false)
+    }
+  }
+
+  return (
+    <Dialog open={isOpen} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-[900px] max-h-[90vh] flex flex-col overflow-hidden">
+        <DialogHeader>
+          <DialogTitle>{newsletter ? `${newsletter.name} Entries` : "Entries"}</DialogTitle>
+          <DialogDescription>
+            Preview stored entries in a sandboxed frame, compare readability extraction, or delete individual entries.
+          </DialogDescription>
+        </DialogHeader>
+
+        {isLoading ? (
+          <div className="flex items-center justify-center py-12 text-sm text-muted-foreground gap-2">
+            <Loader2 className="w-4 h-4 motion-safe:animate-spin" />
+            <span>Loading entries...</span>
+          </div>
+        ) : loadError ? (
+          <div role="alert" className="py-8 text-center text-sm text-destructive">
+            {loadError}
+          </div>
+        ) : entries.length === 0 ? (
+          <div className="py-10 text-center text-sm text-muted-foreground">
+            No entries have been collected for this newsletter yet.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-[260px_1fr] gap-4 min-h-0 flex-1 overflow-hidden">
+            <div className="flex flex-col border border-border rounded-md overflow-y-auto max-h-[240px] md:max-h-[60vh]">
+              {entries.map((entry) => {
+                const isSelected = selectedEntry?.id === entry.id
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    onClick={() => handleSelectEntry(entry.id)}
+                    className={`w-full text-left px-3 py-2.5 border-b border-border last:border-b-0 transition-colors ${
+                      isSelected
+                        ? "bg-accent text-accent-foreground"
+                        : "hover:bg-muted/60 text-foreground"
+                    }`}
+                  >
+                    <p className="text-sm font-medium line-clamp-2">
+                      {entry.subject || "(No subject)"}
+                    </p>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      {formatDateTime(entry.received_at)}
+                    </p>
+                  </button>
+                )
+              })}
+              {hasMore && (
+                <div className="p-2 border-t border-border">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleLoadMore}
+                    disabled={isLoadingMore}
+                    className="w-full text-xs"
+                  >
+                    {isLoadingMore ? "Loading..." : "Load More"}
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            {selectedEntry && (
+              <div className="flex flex-col gap-3 min-w-0 min-h-0">
+                <div className="space-y-2 border-b border-border pb-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-semibold break-words">
+                        {selectedEntry.subject || "(No subject)"}
+                      </h4>
+                      <p className="text-xs text-muted-foreground mt-0.5">
+                        {formatDateTime(selectedEntry.received_at)}
+                      </p>
+                    </div>
+                    <Badge variant="secondary" data-testid="preview-mode-badge">
+                      {previewModeLabel}
+                    </Badge>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleTestReadability}
+                        disabled={isExtracting || isDeleting}
+                      >
+                        {isExtracting ? (
+                          <Loader2 className="w-3.5 h-3.5 motion-safe:animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {currentPreview
+                            ? previewMode === "extracted"
+                              ? "Show Raw Sanitized"
+                              : "Show Extracted"
+                            : "Test Readability Extraction"}
+                        </span>
+                      </Button>
+
+                      {currentPreview && (
+                        <div className="inline-flex rounded-md border border-border overflow-hidden" role="group" aria-label="Preview mode">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewMode("raw_sanitized")}
+                            aria-pressed={previewMode === "raw_sanitized"}
+                            className={`px-2.5 py-1 text-xs font-medium transition-colors ${
+                              previewMode === "raw_sanitized"
+                                ? "bg-primary text-primary-foreground"
+                                : "bg-background text-muted-foreground hover:bg-muted"
+                            }`}
+                          >
+                            Raw Sanitized
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewMode("extracted")}
+                            aria-pressed={previewMode === "extracted"}
+                            className={`px-2.5 py-1 text-xs font-medium border-l border-border transition-colors ${
+                              previewMode === "extracted"
+                                ? "bg-primary text-primary-foreground"
+                                : "bg-background text-muted-foreground hover:bg-muted"
+                            }`}
+                          >
+                            Extracted
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {isConfirmingDelete ? (
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-destructive font-medium" role="status">
+                          Delete entry?
+                        </span>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setIsConfirmingDelete(false)}
+                          disabled={isDeleting}
+                          autoFocus
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="sm"
+                          onClick={handleDeleteEntry}
+                          disabled={isDeleting}
+                        >
+                          {isDeleting ? "Deleting..." : "Confirm Delete"}
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="sm"
+                        onClick={() => setIsConfirmingDelete(true)}
+                        disabled={isDeleting}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete Entry</span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                <iframe
+                  sandbox=""
+                  srcDoc={previewHtml}
+                  title={`Preview of ${selectedEntry.subject || "entry"}`}
+                  className="w-full h-[360px] rounded-md border border-border bg-white"
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}

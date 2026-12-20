@@ -1,27 +1,266 @@
-import { Newsletter } from "@/lib/api"
+"use client"
+
+import { useState } from "react"
+import { Check, Copy, Search } from "lucide-react"
+import { getTagFeedUrl, type Newsletter } from "@/lib/api"
+import { normalizeTags } from "@/lib/utils"
+import { toAbsoluteUrl, useOrigin } from "@/hooks/useOrigin"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { NewsletterCard } from "./NewsletterCard"
+import { toast } from "sonner"
+
+type StatusFilter = "all" | "active" | "paused"
+type SortOption = "name" | "recent" | "entries"
+
+const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "active", label: "Active" },
+  { value: "paused", label: "Paused" },
+]
 
 interface NewsletterListProps {
   newsletters: Newsletter[]
   onEditNewsletter: (newsletter: Newsletter) => void
+  onToggleActive?: (newsletter: Newsletter) => void
+  onViewEntries?: (newsletter: Newsletter) => void
   isAuthEnabled?: boolean
+  masterFeedToken?: string | null
+}
+
+function getAllTags(newsletters: Newsletter[]): string[] {
+  const seen = new Map<string, string>()
+  for (const newsletter of newsletters) {
+    for (const tag of normalizeTags(newsletter.tags)) {
+      const key = tag.toLowerCase()
+      if (!seen.has(key)) {
+        seen.set(key, tag)
+      }
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) => a.localeCompare(b))
+}
+
+function matchesSearch(newsletter: Newsletter, query: string): boolean {
+  if (!query) return true
+  if (newsletter.name.toLowerCase().includes(query)) return true
+  if (newsletter.senders.some((sender) => sender.email.toLowerCase().includes(query))) {
+    return true
+  }
+  if (normalizeTags(newsletter.tags).some((tag) => tag.toLowerCase().includes(query))) {
+    return true
+  }
+  return false
+}
+
+function getTimestamp(value?: string | null): number {
+  if (!value) return -Infinity
+  const parsed = Date.parse(value)
+  return Number.isNaN(parsed) ? -Infinity : parsed
 }
 
 export function NewsletterList({
   newsletters,
   onEditNewsletter,
+  onToggleActive,
+  onViewEntries,
   isAuthEnabled = true,
+  masterFeedToken,
 }: NewsletterListProps) {
+  const origin = useOrigin()
+  const [searchQuery, setSearchQuery] = useState("")
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all")
+  const [sortBy, setSortBy] = useState<SortOption>("name")
+  const [selectedTag, setSelectedTag] = useState<string | null>(null)
+  const [copiedTag, setCopiedTag] = useState(false)
+
+  if (newsletters.length === 0) {
+    return <div className="grid gap-4 sm:grid-cols-1 md:grid-cols-2 lg:grid-cols-3" />
+  }
+
+  const allTags = getAllTags(newsletters)
+  const effectiveSelectedTag =
+    selectedTag && allTags.some((tag) => tag.toLowerCase() === selectedTag.toLowerCase())
+      ? selectedTag
+      : null
+
+  const normalizedQuery = searchQuery.trim().toLowerCase()
+  const filteredNewsletters = newsletters
+    .filter((newsletter) => {
+      if (statusFilter === "active" && !newsletter.is_active) return false
+      if (statusFilter === "paused" && newsletter.is_active) return false
+      if (effectiveSelectedTag) {
+        const lowerSelected = effectiveSelectedTag.toLowerCase()
+        const hasTag = normalizeTags(newsletter.tags).some(
+          (tag) => tag.toLowerCase() === lowerSelected
+        )
+        if (!hasTag) return false
+      }
+      return matchesSearch(newsletter, normalizedQuery)
+    })
+    .sort((a, b) => {
+      if (sortBy === "entries") {
+        const diff = b.entries_count - a.entries_count
+        return diff !== 0 ? diff : a.name.localeCompare(b.name)
+      }
+      if (sortBy === "recent") {
+        const diff = getTimestamp(b.last_received_at) - getTimestamp(a.last_received_at)
+        return diff !== 0 ? diff : a.name.localeCompare(b.name)
+      }
+      return a.name.localeCompare(b.name)
+    })
+
+  const handleCopyTagFeedUrl = async () => {
+    if (!effectiveSelectedTag) return
+    const url = toAbsoluteUrl(getTagFeedUrl(effectiveSelectedTag, masterFeedToken), origin)
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopiedTag(true)
+      toast.success(`Feed link for tag "${effectiveSelectedTag}" copied!`)
+      setTimeout(() => setCopiedTag(false), 2000)
+    } catch (err) {
+      console.error("Failed to copy tag feed URL:", err)
+      toast.error("Failed to copy tag feed link.")
+    }
+  }
+
+  const handleClearFilters = () => {
+    setSearchQuery("")
+    setStatusFilter("all")
+    setSelectedTag(null)
+  }
+
   return (
-    <div className="grid gap-4 sm:grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
-      {newsletters.map((newsletter) => (
-        <NewsletterCard
-          key={newsletter.id}
-          newsletter={newsletter}
-          onEdit={onEditNewsletter}
-          isAuthEnabled={isAuthEnabled}
-        />
-      ))}
+    <div className="space-y-4">
+      <div className="space-y-3 rounded-lg border border-border bg-card p-3">
+        <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+          <div className="relative flex-grow">
+            <Search className="w-4 h-4 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search name, sender, or tag..."
+              aria-label="Search newsletters"
+              className="pl-8 h-9"
+            />
+          </div>
+
+          <div
+            role="group"
+            aria-label="Filter by status"
+            className="inline-flex rounded-md border border-border overflow-hidden shrink-0 self-start sm:self-auto"
+          >
+            {STATUS_FILTERS.map(({ value, label }, index) => {
+              const isSelected = statusFilter === value
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setStatusFilter(value)}
+                  aria-pressed={isSelected}
+                  className={`px-3 py-1.5 text-xs font-medium transition-colors ${
+                    index > 0 ? "border-l border-border" : ""
+                  } ${
+                    isSelected
+                      ? "bg-primary text-primary-foreground"
+                      : "bg-background text-muted-foreground hover:bg-muted"
+                  }`}
+                >
+                  {label}
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+            <label htmlFor="newsletter-sort" className="text-xs text-muted-foreground whitespace-nowrap">
+              Sort
+            </label>
+            <select
+              id="newsletter-sort"
+              value={sortBy}
+              onChange={(e) => {
+                const value = e.target.value
+                if (value === "name" || value === "recent" || value === "entries") {
+                  setSortBy(value)
+                }
+              }}
+              aria-label="Sort newsletters"
+              className="h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <option value="name">Name</option>
+              <option value="recent">Most Recent</option>
+              <option value="entries">Most Entries</option>
+            </select>
+          </div>
+        </div>
+
+        {allTags.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/60">
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by tag">
+              {allTags.map((tag) => {
+                const isSelected =
+                  effectiveSelectedTag !== null &&
+                  effectiveSelectedTag.toLowerCase() === tag.toLowerCase()
+                return (
+                  <Button
+                    key={tag}
+                    type="button"
+                    variant={isSelected ? "default" : "outline"}
+                    size="sm"
+                    aria-pressed={isSelected}
+                    onClick={() => setSelectedTag(isSelected ? null : tag)}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    {tag}
+                  </Button>
+                )
+              })}
+            </div>
+            {effectiveSelectedTag && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleCopyTagFeedUrl}
+                className="h-7 text-xs shrink-0"
+              >
+                {copiedTag ? (
+                  <Check className="w-3.5 h-3.5 text-green-500 mr-1.5" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 mr-1.5" />
+                )}
+                Copy Tag Feed URL
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {filteredNewsletters.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-border py-10 text-center space-y-3">
+          <p className="text-sm text-muted-foreground">
+            No newsletters match your current filters.
+          </p>
+          <Button type="button" variant="outline" size="sm" onClick={handleClearFilters}>
+            Clear filters
+          </Button>
+        </div>
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
+          {filteredNewsletters.map((newsletter) => (
+            <NewsletterCard
+              key={newsletter.id}
+              newsletter={newsletter}
+              onEdit={onEditNewsletter}
+              onToggleActive={onToggleActive}
+              onViewEntries={onViewEntries}
+              isAuthEnabled={isAuthEnabled}
+            />
+          ))}
+        </div>
+      )}
     </div>
   )
 }

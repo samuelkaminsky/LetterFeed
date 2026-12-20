@@ -1,7 +1,13 @@
 "use client"
 
 import { createContext, useState, useEffect, ReactNode } from "react"
-import { getAuthStatus, login as apiLogin, logout as apiLogout, verifyAuth } from "@/lib/api"
+import {
+  getAuthStatus,
+  login as apiLogin,
+  logout as apiLogout,
+  setUnauthorizedHandler,
+  verifyAuth,
+} from "@/lib/api"
 import { useRouter } from "next/navigation"
 
 interface AuthContextType {
@@ -19,6 +25,16 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [isAuthEnabled, setIsAuthEnabled] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const router = useRouter()
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setIsAuthenticated(false)
+      router.push("/login")
+    })
+    return () => {
+      setUnauthorizedHandler(null)
+    }
+  }, [router])
 
   useEffect(() => {
     const checkAuth = async () => {

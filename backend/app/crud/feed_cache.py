@@ -124,11 +124,20 @@ def set_cached_feed(db: Session, feed_id: str, etag: str, content: bytes | str) 
     db.commit()
 
 
+def feed_cache_keys(feed_id: str) -> tuple[str, str, str]:
+    """Return the Atom, RSS, and JSON cache keys for a feed identifier."""
+    return (feed_id, f"{feed_id}:rss", f"{feed_id}:json")
+
+
 def delete_cached_feed(db: Session, feed_id: str) -> None:
-    """Delete cached feed content for a feed_id."""
+    """Delete cached Atom, RSS, and JSON feed content for a feed_id."""
     logger.info(f"Invalidating cache for feed_id={feed_id}")
+    keys = feed_cache_keys(feed_id)
     with _feed_memory_cache_lock:
-        _feed_memory_cache.pop(feed_id, None)
-        _feed_gzip_cache.pop(feed_id, None)
-    db.query(FeedCache).filter(FeedCache.feed_id == feed_id).delete()
+        for key in keys:
+            _feed_memory_cache.pop(key, None)
+            _feed_gzip_cache.pop(key, None)
+    db.query(FeedCache).filter(FeedCache.feed_id.in_(keys)).delete(
+        synchronize_session=False
+    )
     db.commit()

@@ -1,0 +1,161 @@
+import React from "react"
+import { render, screen, fireEvent, waitFor } from "@testing-library/react"
+import "@testing-library/jest-dom"
+import { EntriesDialog } from "../EntriesDialog"
+import * as api from "@/lib/api"
+import { toast } from "sonner"
+
+jest.mock("@/lib/api", () => ({
+  ...jest.requireActual("@/lib/api"),
+  getNewsletterEntries: jest.fn(),
+  deleteNewsletterEntry: jest.fn(),
+  previewExtractHtml: jest.fn(),
+}))
+
+jest.mock("sonner", () => ({
+  toast: {
+    success: jest.fn(),
+    error: jest.fn(),
+  },
+}))
+
+const mockedApi = api as jest.Mocked<typeof api>
+const mockedToast = toast as jest.Mocked<typeof toast>
+
+const mockNewsletter: api.Newsletter = {
+  id: "nl-1",
+  name: "Tech Weekly",
+  slug: "tech-weekly",
+  is_active: true,
+  extract_content: true,
+  senders: [{ id: "s-1", email: "news@tech.example.com" }],
+  entries_count: 2,
+}
+
+const mockEntries: api.Entry[] = [
+  {
+    id: "e-1",
+    newsletter_id: "nl-1",
+    subject: "Issue #42: AI Compilers",
+    body: "<html><body><nav>Menu</nav><article><p>Main content</p></article></body></html>",
+    message_id: "<msg-1@tech.example.com>",
+    received_at: "2026-12-18T12:00:00Z",
+  },
+  {
+    id: "e-2",
+    newsletter_id: "nl-1",
+    subject: "Issue #41: Rust 2027",
+    body: "<p>Second issue body</p>",
+    message_id: "<msg-2@tech.example.com>",
+    received_at: "2026-12-11T12:00:00Z",
+  },
+]
+
+describe("EntriesDialog", () => {
+  beforeEach(() => {
+    jest.clearAllMocks()
+    mockedApi.getNewsletterEntries.mockResolvedValue(mockEntries)
+  })
+
+  it("loads entries and renders selected entry inside a strictly sandboxed iframe", async () => {
+    render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(mockedApi.getNewsletterEntries).toHaveBeenCalledWith("nl-1", 0, 20)
+      expect(screen.getAllByText("Issue #42: AI Compilers").length).toBeGreaterThanOrEqual(1)
+    })
+
+    const iframe = screen.getByTitle("Preview of Issue #42: AI Compilers")
+    expect(iframe).toHaveAttribute("sandbox", "")
+    expect(iframe).toHaveAttribute("srcdoc", mockEntries[0].body)
+    expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Original HTML")
+
+    fireEvent.click(screen.getByRole("button", { name: /Issue #41: Rust 2027/i }))
+    expect(screen.getByTitle("Preview of Issue #41: Rust 2027")).toHaveAttribute(
+      "srcdoc",
+      "<p>Second issue body</p>"
+    )
+  })
+
+  it("calls previewExtractHtml and toggles between extracted and raw sanitized previews", async () => {
+    mockedApi.previewExtractHtml.mockResolvedValueOnce({
+      raw_sanitized: "<div>Raw sanitized body</div>",
+      extracted: "<article>Clean extracted body</article>",
+    })
+
+    render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Test Readability Extraction/i })).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Test Readability Extraction/i }))
+
+    await waitFor(() => {
+      expect(mockedApi.previewExtractHtml).toHaveBeenCalledWith(mockEntries[0].body)
+      expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Extracted (Readability)")
+    })
+
+    const iframe = screen.getByTitle("Preview of Issue #42: AI Compilers")
+    expect(iframe).toHaveAttribute("sandbox", "")
+    expect(iframe).toHaveAttribute("srcdoc", "<article>Clean extracted body</article>")
+
+    fireEvent.click(screen.getByRole("button", { name: "Raw Sanitized" }))
+    expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Raw (Sanitized)")
+    expect(iframe).toHaveAttribute("srcdoc", "<div>Raw sanitized body</div>")
+
+    fireEvent.click(screen.getByRole("button", { name: "Extracted" }))
+    expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Extracted (Readability)")
+    expect(iframe).toHaveAttribute("srcdoc", "<article>Clean extracted body</article>")
+  })
+
+  it("requires inline confirmation before deleting an entry and notifies parent", async () => {
+    const onEntryDeleted = jest.fn()
+    mockedApi.deleteNewsletterEntry.mockResolvedValueOnce({ deleted: true, id: "e-1" })
+
+    render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+        onEntryDeleted={onEntryDeleted}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Delete Entry/i })).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Delete Entry/i }))
+    expect(mockedApi.deleteNewsletterEntry).not.toHaveBeenCalled()
+    expect(screen.getByText("Delete entry?")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /^Cancel$/i })).toHaveFocus()
+
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }))
+    expect(mockedApi.deleteNewsletterEntry).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole("button", { name: /Delete Entry/i }))
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Delete/i }))
+
+    await waitFor(() => {
+      expect(mockedApi.deleteNewsletterEntry).toHaveBeenCalledWith("nl-1", "e-1")
+      expect(onEntryDeleted).toHaveBeenCalledTimes(1)
+      expect(mockedToast.success).toHaveBeenCalledWith("Entry deleted.")
+    })
+
+    expect(screen.queryByTitle("Preview of Issue #42: AI Compilers")).not.toBeInTheDocument()
+    expect(screen.getByTitle("Preview of Issue #41: Rust 2027")).toBeInTheDocument()
+  })
+})

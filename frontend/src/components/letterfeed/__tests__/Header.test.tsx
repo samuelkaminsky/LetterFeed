@@ -171,4 +171,106 @@ describe("Header", () => {
     })
     expect(toast.error).not.toHaveBeenCalled()
   })
+
+  it("polls getSyncStatus every 2s while background sync is running and notifies on completion", async () => {
+    jest.useFakeTimers()
+    const onSyncStatusChange = jest.fn()
+    const runningStatus: api.SyncStatus = {
+      is_running: true,
+      last_run_at: "2026-12-18T12:00:00Z",
+      last_success_at: null,
+      last_status: "running",
+      last_error: null,
+      last_emails_processed: 0,
+      next_run_at: null,
+    }
+    const doneStatus: api.SyncStatus = {
+      ...runningStatus,
+      is_running: false,
+      last_status: "success",
+      last_success_at: "2026-12-18T12:00:04Z",
+      last_emails_processed: 3,
+    }
+
+    mockedApi.processEmails.mockResolvedValueOnce({ message: "Started", status: "running" })
+    mockedApi.getSyncStatus
+      .mockResolvedValueOnce(runningStatus)
+      .mockResolvedValueOnce(runningStatus)
+      .mockResolvedValueOnce(doneStatus)
+
+    try {
+      render(
+        <Header
+          onOpenAddNewsletter={onOpenAddNewsletter}
+          onOpenSettings={onOpenSettings}
+          onProcessSuccess={onProcessSuccess}
+          onSyncStatusChange={onSyncStatusChange}
+        />
+      )
+
+      fireEvent.click(screen.getByText("Process Now"))
+
+      await waitFor(() => {
+        expect(mockedApi.getSyncStatus).toHaveBeenCalledTimes(1)
+      })
+      expect(onProcessSuccess).not.toHaveBeenCalled()
+      expect(onSyncStatusChange).toHaveBeenCalledWith(runningStatus)
+
+      jest.advanceTimersByTime(2000)
+      await waitFor(() => {
+        expect(mockedApi.getSyncStatus).toHaveBeenCalledTimes(2)
+      })
+      expect(onProcessSuccess).not.toHaveBeenCalled()
+
+      jest.advanceTimersByTime(2000)
+      await waitFor(() => {
+        expect(mockedApi.getSyncStatus).toHaveBeenCalledTimes(3)
+        expect(onProcessSuccess).toHaveBeenCalledTimes(1)
+        expect(toast.success).toHaveBeenCalledWith(
+          "Email processing finished successfully!"
+        )
+        expect(onSyncStatusChange).toHaveBeenLastCalledWith(doneStatus)
+      })
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it("stops polling if unmounted while sync is still running", async () => {
+    jest.useFakeTimers()
+    const runningStatus: api.SyncStatus = {
+      is_running: true,
+      last_run_at: "2026-12-18T12:00:00Z",
+      last_success_at: null,
+      last_status: "running",
+      last_error: null,
+      last_emails_processed: 0,
+      next_run_at: null,
+    }
+
+    mockedApi.processEmails.mockResolvedValueOnce({ message: "Started", status: "running" })
+    mockedApi.getSyncStatus.mockResolvedValue(runningStatus)
+
+    try {
+      const { unmount } = render(
+        <Header
+          onOpenAddNewsletter={onOpenAddNewsletter}
+          onOpenSettings={onOpenSettings}
+          onProcessSuccess={onProcessSuccess}
+        />
+      )
+
+      fireEvent.click(screen.getByText("Process Now"))
+      await waitFor(() => {
+        expect(mockedApi.getSyncStatus).toHaveBeenCalledTimes(1)
+      })
+
+      unmount()
+      jest.advanceTimersByTime(6000)
+      expect(mockedApi.getSyncStatus).toHaveBeenCalledTimes(1)
+      expect(onProcessSuccess).not.toHaveBeenCalled()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
 })

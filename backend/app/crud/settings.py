@@ -43,6 +43,7 @@ def create_initial_settings(db: Session) -> None:
             env_data_for_db["imap_password"] = encrypt_string(raw_imap_password)
 
         env_data_for_db["master_feed_token"] = secrets.token_hex(16)
+        env_data_for_db["metadata_version"] = secrets.token_hex(8)
 
         db_settings = SettingsModel(**env_data_for_db)
         db.add(db_settings)
@@ -72,6 +73,21 @@ def _ensure_master_feed_token(db: Session, db_settings: SettingsModel) -> str | 
     return db_settings.master_feed_token
 
 
+def _ensure_metadata_version(db: Session, db_settings: SettingsModel) -> str | None:
+    """Return the settings row's metadata version token, generating one if absent."""
+    if db_settings.metadata_version:
+        return db_settings.metadata_version
+    try:
+        db_settings.metadata_version = secrets.token_hex(8)
+        db.commit()
+        db.refresh(db_settings)
+        logger.info("Generated metadata_version for legacy database.")
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Failed to generate metadata_version: {e}")
+    return db_settings.metadata_version
+
+
 def get_settings(db: Session, with_password: bool = False) -> SettingsSchema:
     """Retrieve application settings, prioritizing environment variables over database."""
     logger.debug("Querying for settings")
@@ -81,8 +97,9 @@ def get_settings(db: Session, with_password: bool = False) -> SettingsSchema:
         # This should not happen if create_initial_settings is called at startup.
         raise RuntimeError("Settings not initialized.")
 
-    # Ensure master_feed_token is present (generates one for legacy databases).
+    # Ensure master_feed_token and metadata_version exist for legacy databases.
     _ensure_master_feed_token(db, db_settings)
+    _ensure_metadata_version(db, db_settings)
 
     # Build dictionary from DB model attributes, handling possible None values
     db_data = {
@@ -168,6 +185,19 @@ def clear_master_feed_token_cache() -> None:
         _master_feed_token_cache.clear()
 
 
+def rotate_master_feed_token(db: Session) -> str | None:
+    """Rotate and persist the master feed token, invalidating related caches."""
+    db_settings = db.query(SettingsModel).first()
+    if not db_settings:
+        return None
+    new_token = secrets.token_hex(16)
+    db_settings.master_feed_token = new_token
+    db.commit()
+    clear_master_feed_token_cache()
+    bump_metadata_version(db)
+    return new_token
+
+
 def create_or_update_settings(db: Session, settings: SettingsCreate) -> SettingsSchema:
     """Create or update application settings."""
     logger.info("Creating or updating settings")
@@ -220,7 +250,7 @@ def create_or_update_settings(db: Session, settings: SettingsCreate) -> Settings
 
     clear_auth_credentials_cache()
     clear_master_feed_token_cache()
-    bump_metadata_version()
+    bump_metadata_version(db)
 
     # Return the updated settings including locked fields for a complete view
     return get_settings(db)

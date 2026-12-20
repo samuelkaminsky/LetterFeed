@@ -10,6 +10,8 @@ jest.mock("@/lib/api", () => ({
   getNewsletters: jest.fn(),
   getSettings: jest.fn(),
   getImapFolders: jest.fn(),
+  getSyncStatus: jest.fn(),
+  updateNewsletter: jest.fn(),
   processEmails: jest.fn(),
 }))
 
@@ -42,6 +44,16 @@ const mockSettings: api.Settings = {
   master_feed_token: "master-123",
 }
 
+const mockSyncStatus: api.SyncStatus = {
+  is_running: false,
+  last_run_at: "2026-12-18T14:00:00Z",
+  last_success_at: "2026-12-18T14:00:00Z",
+  last_status: "success",
+  last_error: null,
+  last_emails_processed: 5,
+  next_run_at: null,
+}
+
 const mockNewsletters: api.Newsletter[] = [
   {
     id: "nl-1",
@@ -66,11 +78,12 @@ describe("Dashboard Page", () => {
     })
     mockedApi.getNewsletters.mockResolvedValue(mockNewsletters)
     mockedApi.getSettings.mockResolvedValue(mockSettings)
+    mockedApi.getSyncStatus.mockResolvedValue(mockSyncStatus)
     mockedApi.getImapFolders.mockResolvedValue(["INBOX", "Archive"])
     mockedApi.processEmails.mockResolvedValue({ message: "Done" })
   })
 
-  it("renders dashboard without calling getImapFolders on initial load and passes isAuthEnabled to cards", async () => {
+  it("renders dashboard with sync status without calling getImapFolders on initial load and passes isAuthEnabled to cards", async () => {
     render(<HomePage />)
 
     await waitFor(() => {
@@ -79,7 +92,9 @@ describe("Dashboard Page", () => {
 
     expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(1)
     expect(mockedApi.getSettings).toHaveBeenCalledTimes(1)
+    expect(mockedApi.getSyncStatus).toHaveBeenCalledTimes(1)
     expect(mockedApi.getImapFolders).not.toHaveBeenCalled()
+    expect(screen.getByText("Sync healthy")).toBeInTheDocument()
     expect(screen.getByText(/\/api\/feeds\/weekly-digest$/)).toBeInTheDocument()
   })
 

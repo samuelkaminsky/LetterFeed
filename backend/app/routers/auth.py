@@ -11,6 +11,7 @@ from app.core.auth import (
     clear_failed_logins,
     create_access_token,
     get_auth_status,
+    get_client_ip,
     oauth2_scheme,
     protected_route,
     record_failed_login,
@@ -41,7 +42,7 @@ def login_for_access_token(
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Verify username and password and return an access token."""
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     check_login_rate_limit(client_ip)
 
     auth_creds = _get_auth_credentials(db)

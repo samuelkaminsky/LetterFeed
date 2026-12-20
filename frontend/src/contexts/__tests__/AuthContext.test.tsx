@@ -235,4 +235,32 @@ describe("AuthContext", () => {
       expect(push).toHaveBeenCalledWith("/login")
     })
   })
+
+  it("registers and cleans up the global 401 unauthorized handler", async () => {
+    mockedApi.getAuthStatus.mockResolvedValue({ auth_enabled: true, authenticated: true })
+    const { unmount } = render(
+      <AuthProvider>
+        <AuthContext.Consumer>
+          {(value) => <span>Is Authenticated: {value?.isAuthenticated.toString()}</span>}
+        </AuthContext.Consumer>
+      </AuthProvider>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText("Is Authenticated: true")).toBeInTheDocument()
+    })
+
+    expect(mockedApi.setUnauthorizedHandler).toHaveBeenCalledWith(expect.any(Function))
+    const registeredHandler = mockedApi.setUnauthorizedHandler.mock.calls[0][0]
+    expect(typeof registeredHandler).toBe("function")
+
+    registeredHandler?.()
+    await waitFor(() => {
+      expect(screen.getByText("Is Authenticated: false")).toBeInTheDocument()
+      expect(push).toHaveBeenCalledWith("/login")
+    })
+
+    unmount()
+    expect(mockedApi.setUnauthorizedHandler).toHaveBeenLastCalledWith(null)
+  })
 })

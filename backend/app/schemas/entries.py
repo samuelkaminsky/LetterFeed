@@ -1,6 +1,6 @@
 import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_serializer
 
 
 class EntryBase(BaseModel):
@@ -26,3 +26,13 @@ class Entry(EntryBase):
     received_at: datetime.datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_serializer("received_at", when_used="json")
+    def serialize_received_at(self, value: datetime.datetime) -> str:
+        """Serialize received_at as a UTC ISO-8601 string in JSON output."""
+        utc_dt = (
+            value.replace(tzinfo=datetime.UTC)
+            if value.tzinfo is None
+            else value.astimezone(datetime.UTC)
+        )
+        return utc_dt.isoformat()

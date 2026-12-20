@@ -1,6 +1,5 @@
 import threading
 from collections import OrderedDict
-from typing import Literal
 
 from nanoid import generate
 from sqlalchemy import func, or_
@@ -8,18 +7,31 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.logging import get_logger
 from app.crud.entries import bump_metadata_version, clear_latest_timestamp_cache
+from app.crud.feed_cache import delete_cached_feed, feed_cache_keys
 from app.models.entries import Entry
+from app.models.feed_cache import FeedCache
 from app.models.newsletters import Newsletter, Sender
 from app.schemas.newsletters import NewsletterCreate, NewsletterUpdate
 
 logger = get_logger(__name__)
 
 
+class SlugConflictError(Exception):
+    """Raised when a requested slug is already assigned to another newsletter."""
+
+
+def serialize_tags(tags: list[str] | None) -> str | None:
+    """Convert a normalized list of tags into a comma-separated string."""
+    if not tags:
+        return None
+    return ",".join(tags)
+
+
 def get_newsletter_by_identifier(db: Session, identifier: str) -> Newsletter | None:
     """Retrieve a single newsletter by its ID or slug."""
     logger.debug(f"Querying for newsletter with identifier={identifier}")
     result = (
-        db.query(Newsletter, func.count(Entry.id))
+        db.query(Newsletter, func.count(Entry.id), func.max(Entry.received_at))
         .outerjoin(Entry, Newsletter.id == Entry.newsletter_id)
         .filter(or_(Newsletter.id == identifier, Newsletter.slug == identifier))
         .group_by(Newsletter.id)
@@ -27,8 +39,9 @@ def get_newsletter_by_identifier(db: Session, identifier: str) -> Newsletter | N
         .first()
     )
     if result:
-        newsletter, count = result
+        newsletter, count, last_received_at = result
         newsletter.entries_count = count
+        newsletter.last_received_at = last_received_at
         return newsletter
     return None
 
@@ -111,13 +124,13 @@ def clear_identity_cache() -> None:
 def get_newsletters(
     db: Session, skip: int = 0, limit: int | None = None
 ) -> list[Newsletter]:
-    """Retrieve a list of newsletters with entry counts."""
+    """Retrieve a list of newsletters with entry counts and latest entry timestamps."""
     logger.debug(f"Querying for newsletters with skip={skip}, limit={limit}")
     query = (
-        db.query(Newsletter, func.count(Entry.id))
+        db.query(Newsletter, func.count(Entry.id), func.max(Entry.received_at))
         .outerjoin(Entry, Newsletter.id == Entry.newsletter_id)
         .group_by(Newsletter.id)
-        .order_by(Newsletter.id)
+        .order_by(func.lower(Newsletter.name), Newsletter.id)
         .options(selectinload(Newsletter.senders))
         .offset(skip)
     )
@@ -126,11 +139,27 @@ def get_newsletters(
     results = query.all()
 
     newsletters_with_count = []
-    for newsletter, count in results:
+    for newsletter, count, last_received_at in results:
         newsletter.entries_count = count
+        newsletter.last_received_at = last_received_at
         newsletters_with_count.append(newsletter)
 
     return newsletters_with_count
+
+
+def get_newsletters_by_tag(db: Session, tag: str) -> list[Newsletter]:
+    """Retrieve newsletters matching the given tag (case-insensitive exact match)."""
+    normalized_tag = tag.strip().lower()
+    if not normalized_tag:
+        return []
+    newsletters = get_newsletters(db)
+    return [
+        nl
+        for nl in newsletters
+        if nl.tags
+        and normalized_tag
+        in {item.strip().lower() for item in nl.tags.split(",") if item.strip()}
+    ]
 
 
 def get_all_newsletters_for_processing(db: Session) -> list[Newsletter]:
@@ -159,6 +188,9 @@ def create_newsletter(db: Session, newsletter: NewsletterCreate) -> Newsletter |
             is_active=newsletter.is_active,
             extract_content=newsletter.extract_content,
             move_to_folder=newsletter.move_to_folder,
+            tags=serialize_tags(newsletter.tags),
+            subject_filter=newsletter.subject_filter,
+            list_id_filter=newsletter.list_id_filter,
         )
         db.add(db_newsletter)
         db.flush()
@@ -173,9 +205,10 @@ def create_newsletter(db: Session, newsletter: NewsletterCreate) -> Newsletter |
         db.refresh(db_newsletter)
 
         logger.info(f"Successfully created newsletter with id={db_newsletter.id}")
-        bump_metadata_version()
+        bump_metadata_version(db)
         clear_identity_cache()
         db_newsletter.entries_count = 0
+        db_newsletter.last_received_at = None
         return db_newsletter
     except Exception as e:
         db.rollback()
@@ -185,8 +218,8 @@ def create_newsletter(db: Session, newsletter: NewsletterCreate) -> Newsletter |
 
 def update_newsletter(
     db: Session, newsletter_id: str, newsletter_update: NewsletterUpdate
-) -> Newsletter | Literal["conflict"] | None:
-    """Update an existing newsletter."""
+) -> Newsletter | None:
+    """Update an existing newsletter, raising SlugConflictError on duplicate slug."""
     logger.info(f"Updating newsletter with id={newsletter_id}")
     db_newsletter = db.query(Newsletter).filter(Newsletter.id == newsletter_id).first()
     if not db_newsletter:
@@ -195,12 +228,17 @@ def update_newsletter(
     if newsletter_update.slug:
         existing_newsletter = get_newsletter_by_slug(db, newsletter_update.slug)
         if existing_newsletter and existing_newsletter.id != newsletter_id:
-            return "conflict"  # Indicates a conflict
+            raise SlugConflictError(
+                f"Slug '{newsletter_update.slug}' is already in use"
+            )
 
     try:
         update_data = newsletter_update.model_dump(exclude_unset=True)
         for key, value in update_data.items():
             if key == "sender_emails":
+                continue
+            if key == "tags":
+                db_newsletter.tags = serialize_tags(value)
                 continue
             setattr(db_newsletter, key, value)
 
@@ -240,9 +278,79 @@ def update_newsletter(
         raise
 
     logger.info(f"Successfully updated newsletter with id={db_newsletter.id}")
-    bump_metadata_version()
+    bump_metadata_version(db)
     clear_identity_cache()
     return get_newsletter_by_identifier(db, newsletter_id)
+
+
+def rotate_newsletter_id(db: Session, newsletter_id: str) -> Newsletter | None:
+    """Rotate a newsletter's ID while preserving fields, senders, entries, and slug."""
+    logger.info(f"Rotating ID for newsletter identifier={newsletter_id}")
+    old_nl = (
+        db.query(Newsletter)
+        .filter(or_(Newsletter.id == newsletter_id, Newsletter.slug == newsletter_id))
+        .first()
+    )
+    if not old_nl:
+        return None
+
+    old_id = old_nl.id
+    old_slug = old_nl.slug
+    cloned_fields = {
+        "name": old_nl.name,
+        "search_folder": old_nl.search_folder,
+        "move_to_folder": old_nl.move_to_folder,
+        "is_active": old_nl.is_active,
+        "extract_content": old_nl.extract_content,
+        "tags": old_nl.tags,
+        "subject_filter": old_nl.subject_filter,
+        "list_id_filter": old_nl.list_id_filter,
+    }
+    # Detach before bulk-repointing children so ORM cascade never deletes moved rows.
+    db.expunge(old_nl)
+
+    new_id = generate(size=10)
+    while new_id == old_id:
+        new_id = generate(size=10)
+
+    try:
+        # Insert with slug=None first to avoid violating the unique slug constraint.
+        new_nl = Newsletter(id=new_id, slug=None, **cloned_fields)
+        db.add(new_nl)
+        db.flush()
+
+        db.query(Sender).filter(Sender.newsletter_id == old_id).update(
+            {Sender.newsletter_id: new_id}, synchronize_session=False
+        )
+        db.query(Entry).filter(Entry.newsletter_id == old_id).update(
+            {Entry.newsletter_id: new_id}, synchronize_session=False
+        )
+        db.query(FeedCache).filter(
+            FeedCache.feed_id.in_(feed_cache_keys(old_id))
+        ).delete(synchronize_session=False)
+        db.query(Newsletter).filter(Newsletter.id == old_id).delete(
+            synchronize_session=False
+        )
+        db.flush()
+
+        new_nl.slug = old_slug
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Failed to rotate newsletter id={old_id}: {e}", exc_info=True)
+        raise
+
+    # Clear memory/gzip caches for the retired ID and invalidate identity/ETag caches.
+    try:
+        delete_cached_feed(db, old_id)
+    except Exception as e:
+        logger.warning(f"Failed to clear memory feed cache for old id={old_id}: {e}")
+    clear_identity_cache()
+    clear_latest_timestamp_cache()
+    bump_metadata_version(db)
+
+    logger.info(f"Rotated newsletter ID from {old_id} to {new_id}")
+    return get_newsletter_by_identifier(db, new_id)
 
 
 def delete_newsletter(db: Session, newsletter_id: str) -> Newsletter | None:
@@ -263,7 +371,7 @@ def delete_newsletter(db: Session, newsletter_id: str) -> Newsletter | None:
     # Invalidate caches: entries are gone (timestamp cache) and the newsletter
     # set changed (metadata version), which busts the master feed's ETag too.
     clear_latest_timestamp_cache()
-    bump_metadata_version()
+    bump_metadata_version(db)
     clear_identity_cache()
 
     logger.info(f"Successfully deleted newsletter with id={newsletter_id}")

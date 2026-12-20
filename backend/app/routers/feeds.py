@@ -3,7 +3,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from email.utils import format_datetime, parsedate_to_datetime
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
@@ -11,19 +11,33 @@ from app.core.auth import is_auth_enabled
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.logging import get_logger
-from app.crud.entries import get_latest_entry_timestamp_cached
+from app.crud.entries import (
+    get_latest_entry_timestamp_cached,
+    get_latest_entry_timestamp_for_newsletters,
+)
 from app.crud.feed_cache import (
     compute_feed_etag,
     get_cached_feed,
     get_gzipped_feed,
     set_cached_feed,
 )
-from app.crud.newsletters import get_newsletter_identity
+from app.crud.newsletters import get_newsletter_identity, get_newsletters_by_tag
 from app.crud.settings import get_master_feed_token
-from app.services.feed_generator import generate_feed, generate_master_feed
+from app.services.feed_generator import (
+    FEED_MEDIA_TYPES,
+    FeedFormat,
+    generate_feed,
+    generate_master_feed,
+    generate_tag_feed,
+)
 
 logger = get_logger(__name__)
 router = APIRouter()
+
+
+def _format_cache_key(base_key: str, feed_format: FeedFormat) -> str:
+    """Return the cache key for a feed format, keeping Atom keys unchanged."""
+    return base_key if feed_format == "atom" else f"{base_key}:{feed_format}"
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -112,6 +126,8 @@ def _conditional_feed_response(
     is_head: bool = False,
     auth_enabled: bool = False,
     accept_encoding: str | None = None,
+    media_type: str = FEED_MEDIA_TYPES["atom"],
+    not_found_detail: str = "Newsletter not found",
 ) -> Response:
     """Serve a feed with ETag/If-Modified-Since handling and DB/memory caching."""
     etag = compute_feed_etag(cache_key, latest_timestamp)
@@ -120,11 +136,11 @@ def _conditional_feed_response(
     if _not_modified(latest_timestamp, etag, if_none_match, if_modified_since):
         return Response(status_code=304, headers=headers)
 
-    cached_feed = get_cached_feed(db, cache_key, etag)
+    cached_feed: str | bytes | None = get_cached_feed(db, cache_key, etag)
     if cached_feed is None:
         feed = generate_fn()
         if not feed:
-            raise HTTPException(status_code=404, detail="Newsletter not found")
+            raise HTTPException(status_code=404, detail=not_found_detail)
         set_cached_feed(db, cache_key, etag, feed)
         cached_feed = feed
 
@@ -133,7 +149,7 @@ def _conditional_feed_response(
             cached_feed.encode("utf-8") if isinstance(cached_feed, str) else cached_feed
         )
         headers["Content-Length"] = str(len(content_bytes))
-        return Response(content=b"", media_type="application/atom+xml", headers=headers)
+        return Response(content=b"", media_type=media_type, headers=headers)
 
     if _accepts_gzip(accept_encoding):
         # Serve the pre-compressed body; GZipMiddleware skips responses that
@@ -141,27 +157,19 @@ def _conditional_feed_response(
         headers["Content-Encoding"] = "gzip"
         return Response(
             content=get_gzipped_feed(cache_key, etag, cached_feed),
-            media_type="application/atom+xml",
+            media_type=media_type,
             headers=headers,
         )
 
-    return Response(
-        content=cached_feed, media_type="application/atom+xml", headers=headers
-    )
+    return Response(content=cached_feed, media_type=media_type, headers=headers)
 
 
-@router.api_route("/feeds/all", methods=["GET", "HEAD"])
-def get_master_feed(
-    request: Request,
-    token: str | None = None,
-    db: Session = Depends(get_db),
-    if_none_match: str | None = Header(default=None),
-    if_modified_since: str | None = Header(default=None),
-) -> Response:
-    """Generate a master Atom feed for all newsletters."""
-    # Authenticate the master feed if auth is enabled. Both is_auth_enabled and
-    # the master token are served from in-memory caches, so a warm secured 304
-    # still issues zero DB queries.
+def _require_master_token_if_auth_enabled(
+    db: Session, token: str | None, feed_label: str
+) -> bool:
+    """Enforce master feed token verification when auth is enabled."""
+    # Both is_auth_enabled and the master token are served from in-memory caches,
+    # so a warm secured 304 still issues zero DB queries.
     auth_enabled = is_auth_enabled(db)
     if auth_enabled:
         master_token = get_master_feed_token(db)
@@ -171,25 +179,89 @@ def get_master_feed(
             or not secrets.compare_digest(token, master_token)
         ):
             logger.warning(
-                "Unauthorized attempt to access master feed (invalid or missing token)"
+                f"Unauthorized attempt to access {feed_label} (invalid or missing token)"
             )
             raise HTTPException(
                 status_code=401, detail="Unauthorized: Invalid or missing token"
             )
+    return auth_enabled
 
-    logger.info("Generating master feed for all newsletters")
+
+@router.api_route("/feeds/all", methods=["GET", "HEAD"])
+def get_master_feed(
+    request: Request,
+    token: str | None = None,
+    feed_format: FeedFormat = Query(default="atom", alias="format"),
+    db: Session = Depends(get_db),
+    if_none_match: str | None = Header(default=None),
+    if_modified_since: str | None = Header(default=None),
+) -> Response:
+    """Generate a master feed for all newsletters in Atom, RSS, or JSON Feed format."""
+    auth_enabled = _require_master_token_if_auth_enabled(db, token, "master feed")
+
+    logger.info(f"Generating master feed for all newsletters (format={feed_format})")
     latest_timestamp = get_latest_entry_timestamp_cached(db)
+    cache_key = _format_cache_key("master", feed_format)
 
     return _conditional_feed_response(
         db,
-        "master",
+        cache_key,
         latest_timestamp,
         if_none_match,
         if_modified_since,
-        lambda: generate_master_feed(db, request=request),
+        lambda: generate_master_feed(db, request=request, feed_format=feed_format),
         is_head=(request.method == "HEAD"),
         auth_enabled=auth_enabled,
         accept_encoding=request.headers.get("accept-encoding"),
+        media_type=FEED_MEDIA_TYPES[feed_format],
+    )
+
+
+@router.api_route("/feeds/tag/{tag}", methods=["GET", "HEAD"])
+def get_tag_feed(
+    tag: str,
+    request: Request,
+    token: str | None = None,
+    feed_format: FeedFormat = Query(default="atom", alias="format"),
+    db: Session = Depends(get_db),
+    if_none_match: str | None = Header(default=None),
+    if_modified_since: str | None = Header(default=None),
+) -> Response:
+    """Generate a combined feed for newsletters carrying the given tag."""
+    normalized_tag = tag.strip().lower()
+    auth_enabled = _require_master_token_if_auth_enabled(
+        db, token, f"tag feed '{normalized_tag}'"
+    )
+
+    newsletters = get_newsletters_by_tag(db, normalized_tag)
+    if not newsletters:
+        raise HTTPException(status_code=404, detail="Tag not found")
+
+    logger.info(
+        f"Generating tag feed for tag='{normalized_tag}' (format={feed_format})"
+    )
+    newsletter_ids = [nl.id for nl in newsletters]
+    latest_timestamp = get_latest_entry_timestamp_for_newsletters(db, newsletter_ids)
+    cache_key = _format_cache_key(f"tag:{normalized_tag}", feed_format)
+
+    return _conditional_feed_response(
+        db,
+        cache_key,
+        latest_timestamp,
+        if_none_match,
+        if_modified_since,
+        lambda: generate_tag_feed(
+            db,
+            normalized_tag,
+            request=request,
+            limit=settings.master_feed_limit,
+            feed_format=feed_format,
+        ),
+        is_head=(request.method == "HEAD"),
+        auth_enabled=auth_enabled,
+        accept_encoding=request.headers.get("accept-encoding"),
+        media_type=FEED_MEDIA_TYPES[feed_format],
+        not_found_detail="Tag not found",
     )
 
 
@@ -197,12 +269,16 @@ def get_master_feed(
 def get_newsletter_feed(
     feed_identifier: str,
     request: Request,
+    feed_format: FeedFormat = Query(default="atom", alias="format"),
     db: Session = Depends(get_db),
     if_none_match: str | None = Header(default=None),
     if_modified_since: str | None = Header(default=None),
 ) -> Response:
-    """Generate an Atom feed for a specific newsletter."""
-    logger.info(f"Generating feed for newsletter with identifier={feed_identifier}")
+    """Generate a feed for a specific newsletter in Atom, RSS, or JSON Feed format."""
+    logger.info(
+        f"Generating feed for newsletter with identifier={feed_identifier} "
+        f"(format={feed_format})"
+    )
 
     # Lightweight identity resolve (cached) — the conditional/304 hot path never
     # needs the entry count or senders that get_newsletter_by_identifier loads.
@@ -230,11 +306,12 @@ def get_newsletter_feed(
     latest_timestamp = get_latest_entry_timestamp_cached(
         db, newsletter_id=newsletter_id
     )
+    cache_key = _format_cache_key(newsletter_id, feed_format)
 
     # Always pass the secure newsletter ID to prevent any internal slug mapping issues.
     return _conditional_feed_response(
         db,
-        newsletter_id,
+        cache_key,
         latest_timestamp,
         if_none_match,
         if_modified_since,
@@ -243,8 +320,10 @@ def get_newsletter_feed(
             newsletter_id,
             request=request,
             limit=settings.newsletter_feed_limit,
+            feed_format=feed_format,
         ),
         is_head=(request.method == "HEAD"),
         auth_enabled=auth_enabled,
         accept_encoding=request.headers.get("accept-encoding"),
+        media_type=FEED_MEDIA_TYPES[feed_format],
     )
