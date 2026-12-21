@@ -1101,6 +1101,85 @@ def _process_emails_locked(db: Session) -> None:
         raise
 
 
+_IMAP_GLOB_CHARS = frozenset("*?[]")
+
+
+def _imap_from_search_token(pattern: str) -> str | None:
+    """Derive a safe ASCII IMAP FROM substring token from a sender pattern, or None."""
+    cleaned = pattern.strip().lower()
+    if not cleaned:
+        return None
+    if any(ord(ch) < 32 or ord(ch) > 126 or ch in {'"', "\\"} for ch in cleaned):
+        return None
+    if not any(ch in _IMAP_GLOB_CHARS for ch in cleaned):
+        return cleaned
+    if cleaned.startswith("*@") and len(cleaned) > 2:
+        domain = cleaned[1:]  # "@example.com"
+        if not any(ch in _IMAP_GLOB_CHARS for ch in domain):
+            return domain
+    return None
+
+
+def _sort_uids_newest_first(uids: Iterable[bytes]) -> list[bytes]:
+    """Deduplicate IMAP UIDs and return them sorted numerically descending."""
+    unique = set(uids)
+    return sorted(
+        unique,
+        key=lambda uid: (int(uid) if uid.isdigit() else -1, uid),
+        reverse=True,
+    )
+
+
+def _search_newsletter_uids_since(
+    mail: imaplib.IMAP4,
+    folder: str,
+    since_str: str,
+    sender_patterns: Sequence[str],
+) -> list[bytes]:
+    """Search a selected mailbox for recent UIDs matching newsletter senders (newest first).
+
+    Uses RFC 3501 ``SINCE <date> FROM "<token>"`` server-side filtering whenever
+    every sender pattern can be safely represented as an ASCII IMAP substring so
+    large folders (such as Archive or All Mail) do not require fetching headers
+    for thousands of unrelated messages. Falls back seamlessly to ``SINCE``-only
+    search for complex glob patterns or if the IMAP server rejects a ``FROM`` query.
+    """
+    tokens: list[str] = []
+    seen_tokens: set[str] = set()
+    can_filter_server_side = bool(sender_patterns)
+    for pattern in sender_patterns:
+        token = _imap_from_search_token(pattern)
+        if token is None:
+            can_filter_server_side = False
+            break
+        if token not in seen_tokens:
+            seen_tokens.add(token)
+            tokens.append(token)
+
+    if can_filter_server_side and tokens:
+        matched_uids: list[bytes] = []
+        fallback_needed = False
+        for token in tokens:
+            status, messages = mail.uid("SEARCH", f'(SINCE {since_str} FROM "{token}")')
+            if status != "OK":
+                logger.warning(
+                    f"IMAP FROM search failed on folder '{folder}' for token='{token}' "
+                    f"(status={status}); falling back to SINCE-only search."
+                )
+                fallback_needed = True
+                break
+            matched_uids.extend(_split_uid_search_response(messages))
+        if not fallback_needed:
+            return _sort_uids_newest_first(matched_uids)
+
+    status, messages = mail.uid("SEARCH", f"(SINCE {since_str})")
+    if status != "OK":
+        raise RuntimeError(
+            f"Failed to search mailbox '{folder}' since {since_str} (status={status})"
+        )
+    return list(reversed(_split_uid_search_response(messages)))
+
+
 def backfill_newsletter_emails(
     db: Session,
     newsletter_id: str,
@@ -1119,8 +1198,9 @@ def backfill_newsletter_emails(
     if not newsletter.senders:
         return BackfillResponse(checked=0, ingested=0, skipped_existing=0)
 
+    sender_patterns = [sender.email.lower() for sender in newsletter.senders]
     sender_map: dict[str, list[Newsletter]] = {
-        sender.email.lower(): [newsletter] for sender in newsletter.senders
+        pattern: [newsletter] for pattern in sender_patterns
     }
     search_folder = newsletter.search_folder or settings.search_folder
     since_dt = datetime.now(UTC) - timedelta(days=days)
@@ -1134,14 +1214,9 @@ def backfill_newsletter_emails(
     ingested = 0
     skipped_existing = 0
     try:
-        status, messages = mail.uid("SEARCH", f"(SINCE {since_str})")
-        if status != "OK":
-            raise RuntimeError(
-                f"Failed to search mailbox '{search_folder}' since {since_str} "
-                f"(status={status})"
-            )
-
-        ordered_uids = list(reversed(_split_uid_search_response(messages)))
+        ordered_uids = _search_newsletter_uids_since(
+            mail, search_folder, since_str, sender_patterns
+        )
         for batch_start in range(0, len(ordered_uids), _HEADER_FETCH_BATCH_SIZE):
             if ingested >= limit:
                 break
@@ -1455,8 +1530,9 @@ def reprocess_newsletter_emails(
     if not newsletter.senders:
         return ReprocessResponse(checked=0, updated=0, ingested=0, folders_scanned=[])
 
+    sender_patterns = [sender.email.lower() for sender in newsletter.senders]
     sender_map: dict[str, list[Newsletter]] = {
-        sender.email.lower(): [newsletter] for sender in newsletter.senders
+        pattern: [newsletter] for pattern in sender_patterns
     }
     search_folder = newsletter.search_folder or settings.search_folder
     explicit_move_folder = newsletter.move_to_folder or settings.move_to_folder
@@ -1515,14 +1591,9 @@ def reprocess_newsletter_emails(
 
             folders_scanned.append(folder)
 
-            status, messages = mail.uid("SEARCH", f"(SINCE {since_str})")
-            if status != "OK":
-                raise RuntimeError(
-                    f"Failed to search mailbox '{folder}' since {since_str} "
-                    f"(status={status})"
-                )
-
-            ordered_uids = list(reversed(_split_uid_search_response(messages)))
+            ordered_uids = _search_newsletter_uids_since(
+                mail, folder, since_str, sender_patterns
+            )
             for batch_start in range(0, len(ordered_uids), _HEADER_FETCH_BATCH_SIZE):
                 if updated + ingested >= limit:
                     break

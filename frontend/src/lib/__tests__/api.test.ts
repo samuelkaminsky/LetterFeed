@@ -178,6 +178,33 @@ describe("API Functions", () => {
 
       await expect(createNewsletter(frozenPayload)).resolves.toBeDefined()
     })
+
+    it("falls back to HTTP status code when statusText is empty (HTTP/2) and labels gateway timeouts", async () => {
+      ;(fetch as jest.Mock).mockResolvedValueOnce({
+        ok: false,
+        json: () => Promise.reject(new SyntaxError("Unexpected token")),
+        statusText: "",
+        status: 500,
+      })
+
+      await expect(reprocessNewsletter("nl-1")).rejects.toThrow(
+        "Failed to reprocess newsletter feed: HTTP 500"
+      )
+      expect(toast.error).toHaveBeenLastCalledWith(
+        "Failed to reprocess newsletter feed: HTTP 500"
+      )
+
+      ;(fetch as jest.Mock).mockResolvedValueOnce({
+        ok: false,
+        json: () => Promise.reject(new SyntaxError("Unexpected token")),
+        statusText: "",
+        status: 524,
+      })
+
+      await expect(reprocessNewsletter("nl-1")).rejects.toThrow(
+        "Failed to reprocess newsletter feed: Request timed out (HTTP 524)"
+      )
+    })
   })
 
   describe("logout", () => {

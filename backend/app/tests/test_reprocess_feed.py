@@ -316,3 +316,69 @@ def test_reprocess_endpoint_success_and_error_mappings(
         "ingested": 0,
         "folders_scanned": ["INBOX", "Archive"],
     }
+
+
+def test_reprocess_uses_imap_from_search_and_falls_back_safely(
+    db_session: Session,
+) -> None:
+    """Reprocess pushes exact and *@domain senders into IMAP SEARCH and falls back cleanly."""
+    _configure_imap_settings(db_session, search_folder="INBOX", move_to_folder=None)
+
+    # 1) Wildcard *@patreon.com + exact sender issues FROM searches and merges newest-first
+    nl_wildcard = create_newsletter(
+        db_session,
+        NewsletterCreate(
+            name="Patreon",
+            sender_emails=["*@patreon.com", "bingo@patreon.com"],
+            keep_in_folder=True,
+        ),
+    )
+    assert nl_wildcard is not None
+
+    search_queries: list[str] = []
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.capabilities = ("IMAP4REV1",)
+    mock_mail.select.return_value = ("OK", [b"2"])
+
+    def fake_uid(command: str, *args: str) -> tuple[str, list[object]]:
+        if command.upper() == "SEARCH":
+            search_queries.append(args[0])
+            return ("OK", [b""])
+        raise AssertionError(f"Unexpected UID command: {command} {args}")
+
+    mock_mail.uid.side_effect = fake_uid
+    with patch(
+        "app.services.email_processor.open_imap_connection", return_value=mock_mail
+    ):
+        reprocess_newsletter_emails(db_session, nl_wildcard.id, days=30, limit=25)
+
+    assert len(search_queries) == 2
+    assert 'FROM "@patreon.com")' in search_queries[0]
+    assert 'FROM "bingo@patreon.com")' in search_queries[1]
+
+    # 2) Server rejecting FROM falls back seamlessly to SINCE-only search
+    fallback_queries: list[str] = []
+    mock_mail_fb = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail_fb.capabilities = ("IMAP4REV1",)
+    mock_mail_fb.select.return_value = ("OK", [b"0"])
+
+    def fake_uid_fallback(command: str, *args: str) -> tuple[str, list[object]]:
+        if command.upper() == "SEARCH":
+            fallback_queries.append(args[0])
+            if "FROM" in args[0]:
+                return ("NO", [b"Unsupported FROM"])
+            return ("OK", [b""])
+        raise AssertionError(f"Unexpected UID command: {command} {args}")
+
+    mock_mail_fb.uid.side_effect = fake_uid_fallback
+    with patch(
+        "app.services.email_processor.open_imap_connection", return_value=mock_mail_fb
+    ):
+        res_fb = reprocess_newsletter_emails(
+            db_session, nl_wildcard.id, days=30, limit=25
+        )
+    assert res_fb.folders_scanned == ["INBOX"]
+    assert len(fallback_queries) == 2
+    assert "FROM" in fallback_queries[0]
+    assert "FROM" not in fallback_queries[1]
+    assert fallback_queries[1].startswith("(SINCE ")
