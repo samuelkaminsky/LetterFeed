@@ -194,14 +194,19 @@ def test_start_scheduler_with_interval(
     )
     create_or_update_settings(db_session, settings_data)
 
-    from app.core.scheduler import start_scheduler_with_interval
+    from datetime import timedelta
+
+    from app.core.scheduler import (
+        INITIAL_CHECK_DELAY_SECONDS,
+        start_scheduler_with_interval,
+    )
 
     start_scheduler_with_interval()
 
     mock_scheduler.add_job.assert_called_with(
         ANY,
         "date",
-        run_date=fixed_now,
+        run_date=fixed_now + timedelta(seconds=INITIAL_CHECK_DELAY_SECONDS),
         id="initial_email_check",
         replace_existing=True,
         misfire_grace_time=60,

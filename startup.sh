@@ -186,15 +186,6 @@ fi
 )
 chmod 600 .env
 
-# Force pull the latest production docker images (to bypass local cached images)
-docker compose pull
-
-# Tear down any running/half-started containers to prevent daemon lock conflicts
-docker compose down || true
-
-# Start LetterFeed cleanly
-docker compose up -d
-
 # Install optional daily SQLite-to-GCS backup script and systemd timer.
 # It is a silent no-op when LETTERFEED_BACKUP_GCS_BUCKET is unset in .env.
 cat > /usr/local/bin/letterfeed-backup.sh <<'EOF'
@@ -354,3 +345,12 @@ EOF
 
 systemctl daemon-reload || true
 systemctl enable --now letterfeed-backup.timer || true
+
+# Force pull the latest production docker images (to bypass local cached images)
+docker compose pull
+
+# Tear down any running/half-started containers to prevent daemon lock conflicts
+docker compose down || true
+
+# Start LetterFeed cleanly
+docker compose up -d
