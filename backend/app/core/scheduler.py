@@ -47,6 +47,9 @@ def start_scheduler_with_interval() -> None:
             minutes=interval,
             id="email_check_job",
             replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=300,
         )
         if not scheduler.running:
             scheduler.add_job(
@@ -55,6 +58,7 @@ def start_scheduler_with_interval() -> None:
                 run_date=datetime.now(UTC),
                 id="initial_email_check",
                 replace_existing=True,
+                misfire_grace_time=60,
             )
             scheduler.start()
             logger.info("Scheduler started.")

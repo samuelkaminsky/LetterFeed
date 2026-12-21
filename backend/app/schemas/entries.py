@@ -1,6 +1,9 @@
 import datetime
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, field_serializer
+from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
+
+_MAX_ENTRY_URL_LENGTH = 2048
 
 
 class EntryBase(BaseModel):
@@ -10,6 +13,25 @@ class EntryBase(BaseModel):
     body: str
     message_id: str
     received_at: datetime.datetime | None = None
+    url: str | None = None
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str | None) -> str | None:
+        """Trim optional URLs, blanking empties and requiring http(s) <= 2048 chars."""
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if len(stripped) > _MAX_ENTRY_URL_LENGTH:
+            raise ValueError(f"URL must be at most {_MAX_ENTRY_URL_LENGTH} characters")
+        if not stripped.startswith(("http://", "https://")):
+            raise ValueError("URL must start with http:// or https://")
+        parsed = urlsplit(stripped)
+        if not parsed.netloc:
+            raise ValueError("URL must include a valid host")
+        return stripped
 
 
 class EntryCreate(EntryBase):

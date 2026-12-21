@@ -290,6 +290,51 @@ def delete_entry(db: Session, newsletter_id: str, entry_id: str) -> bool:
     return True
 
 
+def _run_sqlite_post_purge_maintenance(db: Session) -> None:
+    """Optimize, truncate WAL, and conditionally vacuum SQLite after purging entries."""
+    bind = db.get_bind()
+    if bind.dialect.name != "sqlite":
+        return
+    try:
+        db.execute(text("PRAGMA optimize"))
+        db.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+        freelist_count = int(db.execute(text("PRAGMA freelist_count")).scalar() or 0)
+        page_count = int(db.execute(text("PRAGMA page_count")).scalar() or 0)
+        # Release any implicit read transaction before opening an autocommit connection.
+        db.commit()
+
+        engine = bind.engine
+        db_path = str(engine.url.database or "")
+        should_vacuum = (
+            db_path not in ("", ":memory:")
+            and freelist_count > 0
+            and (
+                freelist_count >= 100
+                or (page_count > 0 and freelist_count / page_count >= 0.25)
+            )
+        )
+        if should_vacuum:
+            logger.info(
+                f"Vacuuming SQLite database ({freelist_count}/{page_count} free pages)"
+            )
+            with engine.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as conn:
+                conn.execute(text("VACUUM"))
+    except Exception as e:
+        logger.warning(f"SQLite post-purge maintenance failed: {e}")
+
+
+def get_all_entries_for_newsletter(db: Session, newsletter_id: str) -> list[Entry]:
+    """Retrieve all stored entries for a newsletter newest first without retention filtering."""
+    return (
+        db.query(Entry)
+        .filter(Entry.newsletter_id == newsletter_id)
+        .order_by(Entry.received_at.desc())
+        .all()
+    )
+
+
 def purge_old_entries(db: Session) -> int:
     """Delete entries older than the retention limit from the database.
 
@@ -314,12 +359,7 @@ def purge_old_entries(db: Session) -> int:
             # must be invalidated explicitly or cached feeds keep serving the
             # aged-out entries.
             bump_metadata_version(db)
-            try:
-                if db.get_bind().dialect.name == "sqlite":
-                    db.execute(text("PRAGMA optimize"))
-                    db.execute(text("PRAGMA wal_checkpoint(PASSIVE)"))
-            except Exception as e:
-                logger.warning(f"SQLite post-purge maintenance failed: {e}")
+            _run_sqlite_post_purge_maintenance(db)
         return deleted_count
     except Exception as e:
         db.rollback()

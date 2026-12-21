@@ -1,4 +1,4 @@
-import { getFeedUrl, type Newsletter } from "@/lib/api"
+import { getFeedUrl, type FeedFormat, type Newsletter } from "@/lib/api"
 import { toAbsoluteUrl } from "@/hooks/useOrigin"
 import { normalizeTags } from "@/lib/utils"
 
@@ -14,10 +14,11 @@ const formatNewsletterOutline = (
   newsletter: Newsletter,
   origin: string,
   isAuthEnabled: boolean,
-  indent: string
+  indent: string,
+  format: FeedFormat
 ): string => {
   const name = escapeXml(newsletter.name)
-  const xmlUrl = escapeXml(toAbsoluteUrl(getFeedUrl(newsletter, isAuthEnabled), origin))
+  const xmlUrl = escapeXml(toAbsoluteUrl(getFeedUrl(newsletter, isAuthEnabled, format), origin))
   return `${indent}<outline type="rss" text="${name}" title="${name}" xmlUrl="${xmlUrl}" />`
 }
 
@@ -30,7 +31,8 @@ const formatNewsletterOutline = (
 export function buildOpml(
   newsletters: Newsletter[],
   origin: string,
-  isAuthEnabled: boolean = true
+  isAuthEnabled: boolean = true,
+  format: FeedFormat = "atom"
 ): string {
   const tagMap = new Map<string, { label: string; items: Newsletter[] }>()
   const untagged: Newsletter[] = []
@@ -55,7 +57,7 @@ export function buildOpml(
   let bodyOutlines: string
   if (tagMap.size === 0) {
     bodyOutlines = newsletters
-      .map((newsletter) => formatNewsletterOutline(newsletter, origin, isAuthEnabled, "      "))
+      .map((newsletter) => formatNewsletterOutline(newsletter, origin, isAuthEnabled, "      ", format))
       .join("\n")
   } else {
     const sortedGroups = Array.from(tagMap.values()).sort((a, b) =>
@@ -64,7 +66,7 @@ export function buildOpml(
     const folderOutlines = sortedGroups.map(({ label, items }) => {
       const escapedTag = escapeXml(label)
       const childLines = items
-        .map((newsletter) => formatNewsletterOutline(newsletter, origin, isAuthEnabled, "        "))
+        .map((newsletter) => formatNewsletterOutline(newsletter, origin, isAuthEnabled, "        ", format))
         .join("\n")
       return [
         `      <outline text="${escapedTag}" title="${escapedTag}">`,
@@ -73,7 +75,7 @@ export function buildOpml(
       ].join("\n")
     })
     const untaggedOutlines = untagged.map((newsletter) =>
-      formatNewsletterOutline(newsletter, origin, isAuthEnabled, "      ")
+      formatNewsletterOutline(newsletter, origin, isAuthEnabled, "      ", format)
     )
     bodyOutlines = [...folderOutlines, ...untaggedOutlines].join("\n")
   }
@@ -99,9 +101,10 @@ export function buildOpml(
 export function downloadOpml(
   newsletters: Newsletter[],
   origin: string,
-  isAuthEnabled: boolean = true
+  isAuthEnabled: boolean = true,
+  format: FeedFormat = "atom"
 ): void {
-  const blob = new Blob([buildOpml(newsletters, origin, isAuthEnabled)], { type: "text/x-opml" })
+  const blob = new Blob([buildOpml(newsletters, origin, isAuthEnabled, format)], { type: "text/x-opml" })
   const url = URL.createObjectURL(blob)
   const link = document.createElement("a")
   link.href = url

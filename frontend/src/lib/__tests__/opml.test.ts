@@ -71,11 +71,23 @@ describe("buildOpml", () => {
     expect(directChildren[0].children[0].getAttribute("text")).toBe("AI & ML")
     expect(directChildren[2].children[0].getAttribute("text")).toBe("AI & ML")
   })
+
+  it("appends format query parameter when format is rss or json", () => {
+    const rssOpml = buildOpml([newsletter({ id: "abc123", tags: ["tech"] })], "https://x.test", true, "rss")
+    expect(rssOpml).toContain('xmlUrl="https://x.test/api/feeds/abc123?format=rss"')
+
+    const jsonOpml = buildOpml([newsletter({ slug: "daily-news" })], "https://x.test", false, "json")
+    expect(jsonOpml).toContain('xmlUrl="https://x.test/api/feeds/daily-news?format=json"')
+  })
 })
 
 describe("downloadOpml", () => {
-  it("downloads the OPML as letterfeed.opml", () => {
-    const createObjectURL = jest.fn(() => "blob:opml")
+  it("downloads the OPML as letterfeed.opml with the requested format", async () => {
+    let capturedBlob: Blob | undefined
+    const createObjectURL = jest.fn((blob: Blob) => {
+      capturedBlob = blob
+      return "blob:opml"
+    })
     const revokeObjectURL = jest.fn()
     Object.assign(URL, { createObjectURL, revokeObjectURL })
     const click = jest.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
@@ -83,10 +95,13 @@ describe("downloadOpml", () => {
       expect(this.href).toBe("blob:opml")
     })
 
-    downloadOpml([newsletter({})], "https://x.test")
+    downloadOpml([newsletter({})], "https://x.test", true, "rss")
 
     expect(click).toHaveBeenCalledTimes(1)
     expect(createObjectURL).toHaveBeenCalledWith(expect.any(Blob))
+    if (capturedBlob && typeof capturedBlob.text === "function") {
+      expect(await capturedBlob.text()).toContain("/api/feeds/abc123?format=rss")
+    }
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:opml")
     click.mockRestore()
   })

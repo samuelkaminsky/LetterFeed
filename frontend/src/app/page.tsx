@@ -11,7 +11,9 @@ import {
   getImapFolders,
   getSyncStatus,
   updateNewsletter,
+  type DiscoveredSender,
   type Newsletter,
+  type NewsletterCreate,
   type Settings as AppSettings,
   type SyncStatus,
 } from "@/lib/api"
@@ -25,6 +27,7 @@ import { MasterFeedCard } from "@/components/letterfeed/MasterFeedCard"
 import { NewsletterDialog } from "@/components/letterfeed/NewsletterDialog"
 import { SettingsDialog } from "@/components/letterfeed/SettingsDialog"
 import { EntriesDialog } from "@/components/letterfeed/EntriesDialog"
+import { DiscoverDialog } from "@/components/letterfeed/DiscoverDialog"
 
 async function safeFetchSyncStatus(): Promise<SyncStatus | null> {
   if (typeof getSyncStatus !== "function") {
@@ -55,6 +58,8 @@ function LetterFeedApp() {
   const [folderOptions, setFolderOptions] = useState<string[]>([])
 
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
+  const [addInitialValues, setAddInitialValues] = useState<Partial<NewsletterCreate> | null>(null)
+  const [isDiscoverOpen, setIsDiscoverOpen] = useState(false)
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [editingNewsletter, setEditingNewsletter] = useState<Newsletter | null>(null)
   const [entriesNewsletter, setEntriesNewsletter] = useState<Newsletter | null>(null)
@@ -124,6 +129,38 @@ function LetterFeedApp() {
   }, [])
 
   const openAddDialog = () => {
+    setAddInitialValues(null)
+    setIsAddDialogOpen(true)
+    ensureFoldersLoaded()
+  }
+
+  const closeAddDialog = (open: boolean) => {
+    setIsAddDialogOpen(open)
+    if (!open) {
+      setAddInitialValues(null)
+    }
+  }
+
+  const openDiscoverDialog = () => {
+    setIsDiscoverOpen(true)
+    ensureFoldersLoaded()
+  }
+
+  const handleAddDiscoveredCandidate = (
+    candidate: DiscoveredSender,
+    scannedFolder: string | null
+  ) => {
+    const searchFolder =
+      scannedFolder && settings && scannedFolder !== settings.search_folder
+        ? scannedFolder
+        : null
+    setIsDiscoverOpen(false)
+    setAddInitialValues({
+      name: candidate.name || candidate.email,
+      sender_emails: [candidate.email],
+      list_id_filter: candidate.list_id ?? null,
+      search_folder: searchFolder,
+    })
     setIsAddDialogOpen(true)
     ensureFoldersLoaded()
   }
@@ -160,6 +197,8 @@ function LetterFeedApp() {
         sender_emails: newsletter.senders.map((sender) => sender.email),
         search_folder: newsletter.search_folder ?? null,
         move_to_folder: newsletter.move_to_folder ?? null,
+        mark_as_read: newsletter.mark_as_read ?? null,
+        keep_in_folder: newsletter.keep_in_folder ?? false,
         extract_content: newsletter.extract_content,
         tags: newsletter.tags ?? [],
         subject_filter: newsletter.subject_filter ?? null,
@@ -184,6 +223,7 @@ function LetterFeedApp() {
       <div className="container mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <Header
           onOpenAddNewsletter={openAddDialog}
+          onOpenDiscover={openDiscoverDialog}
           onOpenSettings={openSettingsDialog}
           onProcessSuccess={fetchData}
           onSyncStatusChange={setSyncStatus}
@@ -214,10 +254,11 @@ function LetterFeedApp() {
         )}
 
         <NewsletterDialog
+          initialValues={addInitialValues}
           isOpen={isAddDialogOpen}
           folderOptions={folderOptions}
           isAuthEnabled={isAuthEnabled}
-          onOpenChange={setIsAddDialogOpen}
+          onOpenChange={closeAddDialog}
           onSuccess={fetchData}
         />
 
@@ -231,6 +272,15 @@ function LetterFeedApp() {
             setEditingNewsletter(null)
             fetchData()
           }}
+          onBackfillSuccess={fetchData}
+        />
+
+        <DiscoverDialog
+          isOpen={isDiscoverOpen}
+          folderOptions={folderOptions}
+          defaultFolder={settings?.search_folder}
+          onOpenChange={setIsDiscoverOpen}
+          onAddCandidate={handleAddDiscoveredCandidate}
         />
 
         <EntriesDialog
