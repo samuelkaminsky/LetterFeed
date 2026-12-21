@@ -38,6 +38,7 @@ export interface SyncStatus {
     last_emails_processed: number;
     next_run_at: string | null;
     consecutive_failures?: number;
+    imap_idle_active?: boolean;
     recent_runs?: SyncRun[];
 }
 
@@ -99,6 +100,9 @@ export interface NewsletterConfigItem {
     tags?: string[];
     subject_filter?: string | null;
     list_id_filter?: string | null;
+    icon_url?: string | null;
+    strip_after_text?: string | null;
+    subject_strip_prefix?: string | null;
 }
 
 export interface NewsletterExportPayload {
@@ -134,6 +138,9 @@ export interface Newsletter {
   tags?: string[]
   subject_filter?: string | null
   list_id_filter?: string | null
+  icon_url?: string | null
+  strip_after_text?: string | null
+  subject_strip_prefix?: string | null
   last_received_at?: string | null
 }
 
@@ -150,6 +157,9 @@ export interface NewsletterCreate {
     tags?: string[];
     subject_filter?: string | null;
     list_id_filter?: string | null;
+    icon_url?: string | null;
+    strip_after_text?: string | null;
+    subject_strip_prefix?: string | null;
 }
 
 export interface NewsletterUpdate {
@@ -165,6 +175,9 @@ export interface NewsletterUpdate {
     tags?: string[];
     subject_filter?: string | null;
     list_id_filter?: string | null;
+    icon_url?: string | null;
+    strip_after_text?: string | null;
+    subject_strip_prefix?: string | null;
 }
 
 export interface Settings {
@@ -172,6 +185,7 @@ export interface Settings {
     imap_server: string;
     imap_port?: number;
     imap_use_starttls?: boolean;
+    imap_idle_enabled?: boolean;
     imap_username: string;
     search_folder: string;
     move_to_folder?: string | null;
@@ -188,6 +202,7 @@ export interface SettingsCreate {
     imap_server: string;
     imap_port?: number;
     imap_use_starttls?: boolean;
+    imap_idle_enabled?: boolean;
     imap_username: string;
     imap_password?: string | null;
     search_folder: string;

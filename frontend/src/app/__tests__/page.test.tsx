@@ -163,11 +163,14 @@ describe("Dashboard Page", () => {
     })
   })
 
-  it("keeps edit dialog open after backfill and preserves mark_as_read and keep_in_folder on pause/resume", async () => {
+  it("keeps edit dialog open after backfill and preserves mark_as_read, keep_in_folder, and v4 fields on pause/resume", async () => {
     const detailedNewsletter: api.Newsletter = {
       ...mockNewsletters[0],
       mark_as_read: false,
       keep_in_folder: true,
+      icon_url: "https://example.com/favicon.ico",
+      strip_after_text: "Forwarded this email?",
+      subject_strip_prefix: "[Weekly]",
     }
     mockedApi.getNewsletters.mockResolvedValue([detailedNewsletter])
     mockedApi.backfillNewsletter.mockResolvedValueOnce({
@@ -185,7 +188,7 @@ describe("Dashboard Page", () => {
       expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
     })
 
-    // Pause preserves mark_as_read and keep_in_folder
+    // Pause preserves mark_as_read, keep_in_folder, icon_url, strip_after_text, and subject_strip_prefix
     fireEvent.click(screen.getByRole("button", { name: /Pause Newsletter/i }))
     await waitFor(() => {
       expect(mockedApi.updateNewsletter).toHaveBeenCalledWith(
@@ -194,6 +197,9 @@ describe("Dashboard Page", () => {
           is_active: false,
           mark_as_read: false,
           keep_in_folder: true,
+          icon_url: "https://example.com/favicon.ico",
+          strip_after_text: "Forwarded this email?",
+          subject_strip_prefix: "[Weekly]",
         })
       )
     })

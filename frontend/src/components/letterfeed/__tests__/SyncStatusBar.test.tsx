@@ -107,13 +107,105 @@ describe("SyncStatusBar", () => {
     fireEvent.click(toggleButton)
     expect(toggleButton).toHaveAttribute("aria-expanded", "true")
     expect(screen.getByText("Success")).toBeInTheDocument()
+    expect(screen.getByText("5s")).toBeInTheDocument()
     expect(screen.getByText("1 email processed")).toBeInTheDocument()
     expect(screen.getByText("Error")).toBeInTheDocument()
+    expect(screen.getByText("3s")).toBeInTheDocument()
     expect(screen.getByText("0 emails processed")).toBeInTheDocument()
     expect(screen.getByText("Connection timed out")).toBeInTheDocument()
 
     fireEvent.click(toggleButton)
     expect(toggleButton).toHaveAttribute("aria-expanded", "false")
     expect(screen.queryByText("Connection timed out")).not.toBeInTheDocument()
+  })
+
+  it("renders IMAP IDLE live badge when imap_idle_active is true", () => {
+    const { rerender } = render(
+      <SyncStatusBar
+        status={{
+          ...baseStatus,
+          last_status: "success",
+          imap_idle_active: true,
+        }}
+      />
+    )
+    expect(screen.getByText("IMAP IDLE live")).toBeInTheDocument()
+
+    rerender(
+      <SyncStatusBar
+        status={{
+          ...baseStatus,
+          last_status: "success",
+          imap_idle_active: false,
+        }}
+      />
+    )
+    expect(screen.queryByText("IMAP IDLE live")).not.toBeInTheDocument()
+  })
+
+  it("renders consecutive failures pill only when consecutive_failures > 1", () => {
+    const { rerender } = render(
+      <SyncStatusBar
+        status={{
+          ...baseStatus,
+          last_status: "error",
+          consecutive_failures: 1,
+        }}
+      />
+    )
+    expect(screen.queryByText(/consecutive failures/i)).not.toBeInTheDocument()
+
+    rerender(
+      <SyncStatusBar
+        status={{
+          ...baseStatus,
+          last_status: "error",
+          consecutive_failures: 4,
+        }}
+      />
+    )
+    expect(screen.getByText("4 consecutive failures")).toBeInTheDocument()
+  })
+
+  it("formats sub-second and multi-minute durations in history and omits duration when finished_at is null", () => {
+    render(
+      <SyncStatusBar
+        status={{
+          ...baseStatus,
+          last_status: "success",
+          recent_runs: [
+            {
+              id: 1,
+              started_at: "2026-12-18T14:30:00.000Z",
+              finished_at: "2026-12-18T14:30:00.420Z",
+              status: "success",
+              emails_processed: 0,
+              error: null,
+            },
+            {
+              id: 2,
+              started_at: "2026-12-18T14:00:00Z",
+              finished_at: "2026-12-18T14:02:15Z",
+              status: "success",
+              emails_processed: 2,
+              error: null,
+            },
+            {
+              id: 3,
+              started_at: "2026-12-18T13:00:00Z",
+              finished_at: null,
+              status: "error",
+              emails_processed: 0,
+              error: "Interrupted",
+            },
+          ],
+        }}
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: /History/i }))
+    expect(screen.getByText("420ms")).toBeInTheDocument()
+    expect(screen.getByText("2m 15s")).toBeInTheDocument()
+    expect(screen.getByText("Interrupted")).toBeInTheDocument()
   })
 })

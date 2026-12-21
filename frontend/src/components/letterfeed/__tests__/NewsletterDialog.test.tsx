@@ -97,6 +97,9 @@ describe("NewsletterDialog", () => {
           tags: ["tech", "ai"],
           subject_filter: "Digest",
           list_id_filter: "list.example.com",
+          icon_url: null,
+          strip_after_text: null,
+          subject_strip_prefix: null,
         })
         expect(handleSuccess).toHaveBeenCalledTimes(1)
         expect(handleOpenChange).toHaveBeenCalledWith(false)
@@ -283,6 +286,9 @@ describe("NewsletterDialog", () => {
           tags: ["tech"],
           subject_filter: "Weekly",
           list_id_filter: "news.example.com",
+          icon_url: null,
+          strip_after_text: null,
+          subject_strip_prefix: null,
         })
         expect(handleSuccess).toHaveBeenCalledTimes(1)
         expect(handleOpenChange).toHaveBeenCalledWith(false)
@@ -612,6 +618,134 @@ describe("NewsletterDialog", () => {
         />
       )
       expect(screen.queryByText("Reprocess Feed from IMAP")).not.toBeInTheDocument()
+    })
+
+    it("submits trimmed icon_url, strip_after_text, and subject_strip_prefix in add mode", async () => {
+      mockedApi.createNewsletter.mockResolvedValueOnce({
+        ...mockNewsletter,
+        id: "new-v4",
+      })
+
+      render(
+        <NewsletterDialog
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      const iconInput = screen.getByLabelText(/Feed Icon URL \(optional\)/i)
+      const cutoffInput = screen.getByLabelText(/Footer Cutoff Text \(optional\)/i)
+      const prefixInput = screen.getByLabelText(/Subject Prefix to Strip \(optional\)/i)
+
+      expect(iconInput).toHaveAttribute("id", "icon_url")
+      expect(cutoffInput).toHaveAttribute("id", "strip_after_text")
+      expect(cutoffInput).toHaveAttribute("maxLength", "200")
+      expect(prefixInput).toHaveAttribute("id", "subject_strip_prefix")
+      expect(prefixInput).toHaveAttribute("maxLength", "120")
+
+      fireEvent.change(screen.getByLabelText(/Newsletter Name/i), { target: { value: "Polished News" } })
+      fireEvent.change(screen.getByPlaceholderText(SENDER_PLACEHOLDER), {
+        target: { value: "news@polished.example.com" },
+      })
+      fireEvent.change(iconInput, { target: { value: "  https://polished.example.com/favicon.ico  " } })
+      fireEvent.change(cutoffInput, { target: { value: "  Forwarded this email?  " } })
+      fireEvent.change(prefixInput, { target: { value: "  [Weekly Digest]  " } })
+
+      fireEvent.click(screen.getByRole("button", { name: /Register Newsletter/i }))
+
+      await waitFor(() => {
+        expect(mockedApi.createNewsletter).toHaveBeenCalledWith(
+          expect.objectContaining({
+            icon_url: "https://polished.example.com/favicon.ico",
+            strip_after_text: "Forwarded this email?",
+            subject_strip_prefix: "[Weekly Digest]",
+          })
+        )
+      })
+    })
+
+    it("prefills and updates icon_url, strip_after_text, and subject_strip_prefix in edit mode", async () => {
+      mockedApi.updateNewsletter.mockResolvedValueOnce({
+        ...mockNewsletter,
+        icon_url: null,
+        strip_after_text: "Unsubscribe",
+        subject_strip_prefix: "[Digest]",
+      })
+
+      render(
+        <NewsletterDialog
+          newsletter={{
+            ...mockNewsletter,
+            icon_url: "https://example.com/old.ico",
+            strip_after_text: "Forwarded this email?",
+            subject_strip_prefix: "[Old]",
+          }}
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      const iconInput = screen.getByLabelText(/Feed Icon URL \(optional\)/i)
+      const cutoffInput = screen.getByLabelText(/Footer Cutoff Text \(optional\)/i)
+      const prefixInput = screen.getByLabelText(/Subject Prefix to Strip \(optional\)/i)
+
+      expect(iconInput).toHaveValue("https://example.com/old.ico")
+      expect(cutoffInput).toHaveValue("Forwarded this email?")
+      expect(prefixInput).toHaveValue("[Old]")
+
+      fireEvent.change(iconInput, { target: { value: "   " } })
+      fireEvent.change(cutoffInput, { target: { value: "Unsubscribe" } })
+      fireEvent.change(prefixInput, { target: { value: "[Digest]" } })
+
+      fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }))
+
+      await waitFor(() => {
+        expect(mockedApi.updateNewsletter).toHaveBeenCalledWith(
+          "1",
+          expect.objectContaining({
+            icon_url: null,
+            strip_after_text: "Unsubscribe",
+            subject_strip_prefix: "[Digest]",
+          })
+        )
+      })
+    })
+
+    it.each([
+      "javascript:alert(1)",
+      "ftp://example.com/favicon.ico",
+      "http://",
+      `https://example.com/${"a".repeat(490)}`,
+    ])("rejects invalid icon_url on submit: %s", async (badUrl) => {
+      render(
+        <NewsletterDialog
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      fireEvent.change(screen.getByLabelText(/Newsletter Name/i), { target: { value: "Bad Icon" } })
+      fireEvent.change(screen.getByPlaceholderText(SENDER_PLACEHOLDER), {
+        target: { value: "news@example.com" },
+      })
+      fireEvent.change(screen.getByLabelText(/Feed Icon URL \(optional\)/i), {
+        target: { value: badUrl },
+      })
+
+      fireEvent.click(screen.getByRole("button", { name: /Register Newsletter/i }))
+
+      await waitFor(() => {
+        expect(mockedToast.error).toHaveBeenCalledWith(
+          expect.stringMatching(/Feed Icon URL/i)
+        )
+      })
+      expect(mockedApi.createNewsletter).not.toHaveBeenCalled()
     })
   })
 })

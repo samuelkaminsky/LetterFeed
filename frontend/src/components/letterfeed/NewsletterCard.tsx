@@ -18,7 +18,7 @@ import {
   Loader2,
 } from "lucide-react"
 import { Newsletter, getFeedUrl, type FeedFormat } from "@/lib/api"
-import { formatDateTime, normalizeTags } from "@/lib/utils"
+import { formatDateTime, isNewsletterStale, isValidHttpUrl, normalizeTags } from "@/lib/utils"
 import { toast } from "sonner"
 import { toAbsoluteUrl, useOrigin } from "@/hooks/useOrigin"
 
@@ -51,7 +51,13 @@ export function NewsletterCard({
   const feedUrl = getFeedUrl(newsletter, isAuthEnabled, format)
   const absoluteUrl = toAbsoluteUrl(feedUrl, useOrigin())
   const [copied, setCopied] = useState(false)
+  const [failedIconUrl, setFailedIconUrl] = useState<string | null>(null)
   const tags = normalizeTags(newsletter.tags)
+  const iconUrl = newsletter.icon_url?.trim() || null
+  const showIconImage = Boolean(
+    iconUrl && isValidHttpUrl(iconUrl) && failedIconUrl !== iconUrl
+  )
+  const isStale = isNewsletterStale(newsletter)
 
   const handleCopy = async () => {
     try {
@@ -71,11 +77,32 @@ export function NewsletterCard({
         <div className="flex justify-between items-start gap-2">
           <div className="min-w-0">
             <CardTitle className="flex flex-wrap items-center gap-2">
-              <Rss className="w-5 h-5 text-orange-500 shrink-0" />
+              {showIconImage && iconUrl ? (
+                // Arbitrary user-supplied favicon URLs cannot use next/image domain allowlists
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={iconUrl}
+                  alt=""
+                  className="w-5 h-5 rounded shrink-0 object-cover"
+                  referrerPolicy="no-referrer"
+                  onError={() => setFailedIconUrl(iconUrl)}
+                />
+              ) : (
+                <Rss className="w-5 h-5 text-orange-500 shrink-0" />
+              )}
               <span className="break-words">{newsletter.name}</span>
               {!newsletter.is_active && (
                 <Badge variant="outline" className="text-muted-foreground">
                   Paused
+                </Badge>
+              )}
+              {isStale && (
+                <Badge
+                  variant="outline"
+                  className="text-amber-700 dark:text-amber-400 border-amber-500/40"
+                  title="No new issues received in over 30 days"
+                >
+                  Stale
                 </Badge>
               )}
             </CardTitle>

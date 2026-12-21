@@ -9,10 +9,12 @@ import {
   Clock,
   History,
   Loader2,
+  Radio,
 } from "lucide-react"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import type { SyncStatus } from "@/lib/api"
-import { formatDateTime } from "@/lib/utils"
+import { formatDateTime, formatDuration } from "@/lib/utils"
 
 interface SyncStatusBarProps {
   status: SyncStatus | null
@@ -29,31 +31,50 @@ export function SyncStatusBar({ status }: SyncStatusBarProps) {
   const isRunning = status.is_running
   const recentRuns = status.recent_runs ?? []
   const hasHistory = recentRuns.length > 0
+  const consecutiveFailures = status.consecutive_failures ?? 0
 
   return (
     <section aria-label="Email sync status" className="mb-6 space-y-2">
       <div className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-lg border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground">
-        <div className="flex items-center gap-1.5 font-medium text-foreground">
-          {isRunning ? (
-            <>
-              <Loader2 className="w-3.5 h-3.5 text-orange-500 motion-safe:animate-spin" />
-              <span>Syncing...</span>
-            </>
-          ) : isError ? (
-            <>
-              <AlertCircle className="w-3.5 h-3.5 text-destructive" />
-              <span className="text-destructive">Last sync failed</span>
-            </>
-          ) : status.last_status === "success" ? (
-            <>
-              <CheckCircle2 className="w-3.5 h-3.5 text-green-600 dark:text-green-400" />
-              <span>Sync healthy</span>
-            </>
-          ) : (
-            <>
-              <Clock className="w-3.5 h-3.5 text-muted-foreground" />
-              <span>Idle</span>
-            </>
+        <div className="flex flex-wrap items-center gap-2 font-medium text-foreground">
+          <div className="flex items-center gap-1.5">
+            {isRunning ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 text-orange-500 motion-safe:animate-spin" />
+                <span>Syncing...</span>
+              </>
+            ) : isError ? (
+              <>
+                <AlertCircle className="w-3.5 h-3.5 text-destructive" />
+                <span className="text-destructive">Last sync failed</span>
+              </>
+            ) : status.last_status === "success" ? (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5 text-green-600 dark:text-green-400" />
+                <span>Sync healthy</span>
+              </>
+            ) : (
+              <>
+                <Clock className="w-3.5 h-3.5 text-muted-foreground" />
+                <span>Idle</span>
+              </>
+            )}
+          </div>
+
+          {status.imap_idle_active && (
+            <Badge
+              variant="outline"
+              className="border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-400"
+            >
+              <Radio className="w-3 h-3" aria-hidden="true" />
+              <span>IMAP IDLE live</span>
+            </Badge>
+          )}
+
+          {consecutiveFailures > 1 && (
+            <Badge variant="destructive">
+              {consecutiveFailures} consecutive failures
+            </Badge>
           )}
         </div>
 
@@ -118,6 +139,7 @@ export function SyncStatusBar({ status }: SyncStatusBarProps) {
         >
           {recentRuns.map((run, index) => {
             const runFailed = run.status === "error"
+            const duration = formatDuration(run.started_at, run.finished_at)
             return (
               <div
                 key={run.id ?? `${run.started_at}-${index}`}
@@ -138,6 +160,9 @@ export function SyncStatusBar({ status }: SyncStatusBarProps) {
                     )}
                   </span>
                   <span>{formatDateTime(run.started_at)}</span>
+                  {duration && (
+                    <span className="font-mono text-[11px]">{duration}</span>
+                  )}
                   <span>
                     {run.emails_processed} email{run.emails_processed === 1 ? "" : "s"} processed
                   </span>

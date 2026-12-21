@@ -205,6 +205,9 @@ function LetterFeedApp() {
         tags: newsletter.tags ?? [],
         subject_filter: newsletter.subject_filter ?? null,
         list_id_filter: newsletter.list_id_filter ?? null,
+        icon_url: newsletter.icon_url ?? null,
+        strip_after_text: newsletter.strip_after_text ?? null,
+        subject_strip_prefix: newsletter.subject_strip_prefix ?? null,
       })
       toast.success(`${nextActive ? "Resumed" : "Paused"} ${newsletter.name}.`)
       void fetchData()

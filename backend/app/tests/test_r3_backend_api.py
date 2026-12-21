@@ -767,6 +767,9 @@ def test_export_and_import_newsletters_round_trip_and_isolation(
         "list_id_filter": "digest.example.com",
         "mark_as_read": True,
         "keep_in_folder": True,
+        "icon_url": None,
+        "strip_after_text": None,
+        "subject_strip_prefix": None,
     }
 
     # Import into fresh state (skip duplicates & test error isolation)

@@ -1,3 +1,4 @@
+import codecs
 import email
 import fnmatch
 import hashlib
@@ -31,8 +32,11 @@ from app.core.logging import get_logger
 from app.core.sanitization import (
     extract_canonical_url,
     format_plain_text_as_html,
+    resolve_cid_images,
     sanitize_html,
+    strip_after_marker,
     strip_control_chars,
+    strip_subject_prefix,
 )
 from app.core.sync_status import (
     record_sync_error,
@@ -347,35 +351,61 @@ def _fetch_full_email(mail: imaplib.IMAP4, num: str | bytes) -> Message | None:
     return email.message_from_bytes(payload)
 
 
+def _decode_part_bytes(payload: bytes, charset: str | None) -> str:
+    """Decode MIME part bytes using a validated charset with UTF-8 and Latin-1 fallbacks."""
+    if charset:
+        cleaned_charset = charset.strip()
+        if cleaned_charset:
+            try:
+                codecs.lookup(cleaned_charset)
+                return payload.decode(cleaned_charset, errors="replace")
+            except (LookupError, UnicodeError):
+                pass
+    try:
+        return payload.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return payload.decode("latin-1", errors="replace")
+
+
 def _get_email_body(msg: Message) -> str:
-    """Extract the HTML body from an email message, falling back to formatted plain text."""
-    html_body = ""
-    text_body = ""
+    """Extract the HTML body with inlined cid images, falling back to plain text."""
+    html_parts: list[str] = []
+    text_parts: list[str] = []
     for part in msg.walk():
+        if part.is_multipart():
+            continue
         ctype = part.get_content_type()
-        cdispo = str(part.get("Content-Disposition"))
+        cdispo = str(part.get("Content-Disposition") or "").lower()
         if "attachment" in cdispo:
             continue
 
-        if ctype == "text/html":
-            try:
-                payload = part.get_payload(decode=True)
-                if isinstance(payload, bytes):
-                    charset = part.get_content_charset() or "utf-8"
-                    html_body = payload.decode(charset, "ignore")
-            except Exception:
-                pass
-        elif ctype == "text/plain":
-            try:
-                payload = part.get_payload(decode=True)
-                if isinstance(payload, bytes):
-                    charset = part.get_content_charset() or "utf-8"
-                    text_body = payload.decode(charset, "ignore")
-            except Exception:
-                pass
+        if ctype not in ("text/html", "text/plain"):
+            continue
 
-    # Prefer HTML body, but fall back to formatted plain text if HTML is empty
-    return html_body or format_plain_text_as_html(text_body)
+        try:
+            payload = part.get_payload(decode=True)
+        except Exception as exc:
+            logger.warning(f"Failed to decode MIME payload for {ctype} part: {exc}")
+            continue
+
+        if not isinstance(payload, bytes) or not payload:
+            continue
+
+        decoded = _decode_part_bytes(payload, part.get_content_charset())
+        if not decoded.strip():
+            continue
+
+        if ctype == "text/html":
+            html_parts.append(decoded)
+        else:
+            text_parts.append(decoded)
+
+    html_body = "\n".join(html_parts)
+    if html_body:
+        return resolve_cid_images(html_body, msg)
+
+    text_body = "\n".join(text_parts)
+    return format_plain_text_as_html(text_body)
 
 
 def _extract_and_clean_html(raw_html_content: str) -> dict[str, str]:
@@ -572,18 +602,24 @@ def _prepare_entry_body(
     subject: str,
     sender: str,
 ) -> str:
-    """Optionally extract main content and always sanitize newsletter HTML."""
+    """Optionally extract main content, sanitize HTML, and apply footer cutoff."""
     if newsletter.extract_content:
         try:
             cleaned_data = _extract_and_clean_html(body)
-            return cleaned_data["body"]
+            cleaned_body = cleaned_data["body"]
         except Exception as e:
             logger.warning(
                 f"Failed to extract content from email '{subject}' from {sender} for newsletter {newsletter.name}: {e}. "
                 "Falling back to the sanitized raw body."
             )
-            return sanitize_html(body)
-    return sanitize_html(body)
+            cleaned_body = sanitize_html(body)
+    else:
+        cleaned_body = sanitize_html(body)
+
+    if newsletter.strip_after_text:
+        cleaned_body = strip_after_marker(cleaned_body, newsletter.strip_after_text)
+
+    return cleaned_body
 
 
 def _match_newsletters_for_sender(
@@ -768,9 +804,12 @@ def _process_single_email_with_count(
             received_at = _parse_received_at(msg.get("Date"))
 
             for newsletter in pending_newsletters:
+                entry_subject = strip_subject_prefix(
+                    subject, newsletter.subject_strip_prefix
+                )
                 entry_body = _prepare_entry_body(body, newsletter, subject, sender)
                 entry_schema = EntryCreate(
-                    subject=subject,
+                    subject=entry_subject,
                     body=entry_body,
                     message_id=message_id,
                     received_at=received_at,
@@ -1157,12 +1196,15 @@ def backfill_newsletter_emails(
                     continue
 
                 subject = _decode_header_value(msg.get("Subject") or raw_subject)
+                entry_subject = strip_subject_prefix(
+                    subject, newsletter.subject_strip_prefix
+                )
                 body = _get_email_body(msg)
                 entry_url = extract_canonical_url(body, msg)
                 received_at = _parse_received_at(msg.get("Date"))
                 entry_body = _prepare_entry_body(body, newsletter, subject, sender)
                 entry_schema = EntryCreate(
-                    subject=subject,
+                    subject=entry_subject,
                     body=entry_body,
                     message_id=message_id,
                     received_at=received_at,
@@ -1538,6 +1580,9 @@ def reprocess_newsletter_emails(
                         continue
 
                     subject = _decode_header_value(msg.get("Subject") or raw_subject)
+                    entry_subject = strip_subject_prefix(
+                        subject, newsletter.subject_strip_prefix
+                    )
                     body = _get_email_body(msg)
                     entry_url = extract_canonical_url(body, msg)
                     received_at = _parse_received_at(msg.get("Date"))
@@ -1546,7 +1591,7 @@ def reprocess_newsletter_emails(
                     existing = get_entry_by_message_id(db, message_id, newsletter.id)
                     if existing is not None:
                         try:
-                            existing.subject = subject
+                            existing.subject = entry_subject
                             existing.body = entry_body
                             existing.url = entry_url
                             if received_at is not None:
@@ -1562,7 +1607,7 @@ def reprocess_newsletter_emails(
                             )
                     else:
                         entry_schema = EntryCreate(
-                            subject=subject,
+                            subject=entry_subject,
                             body=entry_body,
                             message_id=message_id,
                             received_at=received_at,
@@ -1618,6 +1663,8 @@ def reextract_newsletter_entries(db: Session, newsletter_id: str) -> ReextractRe
         try:
             extracted = _extract_and_clean_html(entry.body)
             new_body = extracted["body"]
+            if newsletter.strip_after_text:
+                new_body = strip_after_marker(new_body, newsletter.strip_after_text)
             if new_body and new_body.strip() and new_body != entry.body:
                 entry.body = new_body
                 updated += 1

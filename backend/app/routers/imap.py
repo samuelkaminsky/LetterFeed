@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.imap import _test_imap_connection, get_folders
+from app.core.imap_idle import is_imap_idle_active, restart_imap_idle_watcher
 from app.core.logging import get_logger
 from app.core.scheduler import get_next_run_time, reschedule_email_job
 from app.core.sync_status import SyncStatus, get_sync_status
@@ -40,9 +41,10 @@ router = APIRouter()
 
 
 class ImapSyncStatus(SyncStatus):
-    """Sync status response including the next scheduled run timestamp."""
+    """Sync status response including the next scheduled run timestamp and IDLE state."""
 
     next_run_at: datetime | None = None
+    imap_idle_active: bool = False
 
     @field_serializer("next_run_at", when_used="json")
     def serialize_next_run_at(self, value: datetime | None) -> str | None:
@@ -90,6 +92,7 @@ def update_settings(settings_data: SettingsCreate, db: Session = Depends(get_db)
     # Apply the (possibly changed) check interval to the running scheduler so it
     # takes effect without requiring a restart.
     reschedule_email_job(updated.email_check_interval)
+    restart_imap_idle_watcher()
     return updated
 
 
@@ -205,11 +208,12 @@ def trigger_email_processing() -> dict[str, str]:
 
 @router.get("/imap/status", response_model=ImapSyncStatus)
 def read_sync_status() -> ImapSyncStatus:
-    """Retrieve email synchronization status and next scheduled run time."""
+    """Retrieve email synchronization status, next scheduled run time, and IDLE state."""
     status_snapshot = get_sync_status()
     return ImapSyncStatus(
         **status_snapshot.model_dump(),
         next_run_at=get_next_run_time(),
+        imap_idle_active=is_imap_idle_active(),
     )
 
 

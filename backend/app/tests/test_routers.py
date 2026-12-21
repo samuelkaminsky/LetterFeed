@@ -399,6 +399,7 @@ def test_imap_status_endpoint_and_next_run_time(client: TestClient):
                 "consecutive_failures": 0,
                 "recent_runs": [],
                 "next_run_at": None,
+                "imap_idle_active": False,
             }
 
             expected_next = datetime(2026, 12, 20, 7, 15, 0, tzinfo=UTC)
