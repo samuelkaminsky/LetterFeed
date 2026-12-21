@@ -1,6 +1,6 @@
 """Scheduler for background tasks like email processing."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
 
@@ -10,6 +10,8 @@ from app.crud.settings import get_settings
 from app.services.email_processor import ProcessingInProgressError, process_emails
 
 logger = get_logger(__name__)
+
+INITIAL_CHECK_DELAY_SECONDS = 15
 
 
 def job() -> None:
@@ -55,7 +57,8 @@ def start_scheduler_with_interval() -> None:
             scheduler.add_job(
                 job,
                 "date",
-                run_date=datetime.now(UTC),
+                run_date=datetime.now(UTC)
+                + timedelta(seconds=INITIAL_CHECK_DELAY_SECONDS),
                 id="initial_email_check",
                 replace_existing=True,
                 misfire_grace_time=60,
