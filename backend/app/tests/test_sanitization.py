@@ -272,6 +272,42 @@ def test_sanitize_html_decomposes_hidden_preheaders_and_preserves_visible_styles
     assert "style=" not in cleaned.lower()
 
 
+def test_sanitize_html_preserves_mjml_font_size_zero_layout_wrappers():
+    mjml_html = (
+        '<div style="display:none">Real hidden preheader</div>'
+        '<span style="font-size:0px">Leaf zero-font preheader</span>'
+        "<table><tbody><tr>"
+        '<td style="direction:ltr;font-size:0px;padding:30px 16px 0;text-align:center;">'
+        '<div style="display:inline-block;font-size:13px;">'
+        "<table><tbody><tr>"
+        '<td style="font-size:0px;padding:10px 16px;">'
+        '<div class="styled-via-css-class">Headline inside MJML td</div>'
+        "</td>"
+        '<td style="font-size:0px;padding:0;">'
+        '<img src="https://cdn.example/hero.jpg" alt="Hero">'
+        "</td>"
+        '<td style="font-size:0px;">'
+        '<a href="https://example.com/post">Upgrade to unlock</a>'
+        "</td>"
+        "</tr></tbody></table>"
+        "</div>"
+        "</td>"
+        "</tr></tbody></table>"
+        '<div style="visibility:hidden"><span style="visibility:visible">Explicitly visible child</span></div>'
+        '<div style="font-size:0px"><span style="font-size:14px">Inline positive font child</span></div>'
+    )
+    cleaned = sanitize_html(mjml_html)
+
+    assert "Real hidden preheader" not in cleaned
+    assert "Leaf zero-font preheader" not in cleaned
+    assert "Headline inside MJML td" in cleaned
+    assert 'src="https://cdn.example/hero.jpg"' in cleaned
+    assert 'href="https://example.com/post"' in cleaned
+    assert "Upgrade to unlock" in cleaned
+    assert "Explicitly visible child" in cleaned
+    assert "Inline positive font child" in cleaned
+
+
 def test_sanitize_html_strips_spacers_and_cleans_anchor_hrefs():
     raw_html = (
         "<p>Hello\u200b\u200c\u200d\u2060\ufeff\u034f\u00adworld</p>"
