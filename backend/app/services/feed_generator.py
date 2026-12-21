@@ -1,4 +1,5 @@
 import json
+import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from typing import Literal
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -9,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import is_auth_enabled
 from app.core.config import settings
-from app.core.sanitization import html_to_plain_summary
+from app.core.sanitization import extract_lead_image_url, html_to_plain_summary
 from app.crud.entries import (
     get_all_entries,
     get_entries_by_newsletter,
@@ -25,6 +26,11 @@ FEED_MEDIA_TYPES: dict[FeedFormat, str] = {
     "rss": "application/rss+xml",
     "json": "application/feed+json",
 }
+
+_ATOM_NS = "http://www.w3.org/2005/Atom"
+_DC_NS = "http://purl.org/dc/elements/1.1/"
+ET.register_namespace("", _ATOM_NS)
+ET.register_namespace("dc", _DC_NS)
 
 
 def _trusted_hosts() -> set[str]:
@@ -147,24 +153,112 @@ def _entry_tags(entry: Entry) -> list[str]:
     return _parse_newsletter_tags(raw_tags if isinstance(raw_tags, str) else None)
 
 
+def _validate_http_url(raw_url: object) -> str | None:
+    """Return a trimmed HTTP(S) URL with a valid host, or None."""
+    if not isinstance(raw_url, str):
+        return None
+    candidate = raw_url.strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return None
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return None
+    if (
+        parts.scheme.lower() not in {"http", "https"}
+        or not parts.netloc
+        or not parts.hostname
+    ):
+        return None
+    return candidate
+
+
+def _infer_image_mime_type(image_url: str) -> str:
+    """Infer an image MIME type from a URL path extension, defaulting to JPEG."""
+    path = urlsplit(image_url).path.lower()
+    if path.endswith(".png"):
+        return "image/png"
+    if path.endswith(".gif"):
+        return "image/gif"
+    if path.endswith(".webp"):
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _restore_atom_entry_link_attrs(atom_bytes: bytes, fg: FeedGenerator) -> bytes:
+    """Restore rel/type/length attributes on Atom entry links dropped by feedgen 1.0."""
+    if not isinstance(atom_bytes, bytes):
+        return atom_bytes
+
+    fg_entries: object = fg.entry()
+    if not isinstance(fg_entries, list) or not fg_entries:
+        return atom_bytes
+
+    links_by_entry_id: dict[str, list[dict[str, str]]] = {}
+    for fe in fg_entries:
+        entry_id: object = fe.id()
+        raw_links: object = fe.link()
+        if not isinstance(entry_id, str) or not isinstance(raw_links, list):
+            continue
+        link_dicts: list[dict[str, str]] = [
+            {k: v for k, v in item.items() if isinstance(k, str) and isinstance(v, str)}
+            for item in raw_links
+            if isinstance(item, dict)
+        ]
+        if link_dicts:
+            links_by_entry_id[entry_id] = link_dicts
+
+    if not links_by_entry_id:
+        return atom_bytes
+
+    root = ET.fromstring(atom_bytes)
+    entry_tag = f"{{{_ATOM_NS}}}entry"
+    id_tag = f"{{{_ATOM_NS}}}id"
+    link_tag = f"{{{_ATOM_NS}}}link"
+    modified = False
+
+    for entry_elem in root.findall(entry_tag):
+        id_elem = entry_elem.find(id_tag)
+        if id_elem is None or id_elem.text is None:
+            continue
+        entry_link_dicts = links_by_entry_id.get(id_elem.text)
+        if not entry_link_dicts:
+            continue
+        link_elems = entry_elem.findall(link_tag)
+        for link_elem, link_meta in zip(link_elems, entry_link_dicts, strict=False):
+            if link_elem.get("href") != link_meta.get("href"):
+                continue
+            for attr in ("rel", "type", "hreflang", "title", "length"):
+                val = link_meta.get(attr)
+                if val and attr not in link_elem.attrib:
+                    link_elem.set(attr, val)
+                    modified = True
+
+    if not modified:
+        return atom_bytes
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
 def _create_feed_generator(
     feed_id: str,
     title: str,
     feed_url: str,
     description: str,
     base_url: str | None = None,
+    icon_url: str | None = None,
 ) -> FeedGenerator:
     """Initialize and configure a FeedGenerator instance."""
     url = (base_url or settings.app_base_url).rstrip("/")
-    logo_url = f"{url}/logo.png"
-    icon_url = f"{url}/favicon.ico"
+    custom_icon = _validate_http_url(icon_url)
+    logo_url = custom_icon or f"{url}/logo.png"
+    favicon_url = custom_icon or f"{url}/favicon.ico"
 
     fg = FeedGenerator()
     fg.load_extension("dc")
     fg.id(feed_id)
     fg.title(title)
     fg.logo(logo_url)
-    fg.icon(icon_url)
+    fg.icon(favicon_url)
     fg.link(href=feed_url, rel="self")
     fg.link(href=f"{url}/", rel="alternate")
     fg.description(description)
@@ -198,6 +292,10 @@ def _add_entries_to_feed(
         fe.description(html_to_plain_summary(body) or entry.subject)
         fe.content(body, type="html")
 
+        lead_image_url = extract_lead_image_url(body)
+        if lead_image_url is not None:
+            fe.enclosure(lead_image_url, "0", _infer_image_mime_type(lead_image_url))
+
         timestamp = _normalize_received_at(entry.received_at)
         fe.published(timestamp)
         fe.updated(timestamp)
@@ -210,19 +308,26 @@ def _build_json_feed(
     base_url: str,
     entries: list[Entry],
     is_master_feed: bool = False,
+    icon_url: str | None = None,
 ) -> bytes:
     """Serialize newsletter entries into a JSON Feed 1.1 document."""
     url = base_url.rstrip("/")
+    custom_icon = _validate_http_url(icon_url)
     items: list[dict[str, object]] = []
     for entry in entries:
         timestamp = _normalize_received_at(entry.received_at).isoformat()
+        body = entry.body or ""
         item: dict[str, object] = {
             "id": f"urn:letterfeed:entry:{entry.id}",
             "title": _entry_title(entry, is_master_feed),
-            "content_html": entry.body or "",
+            "summary": html_to_plain_summary(body) or entry.subject,
+            "content_html": body,
             "date_published": timestamp,
             "date_modified": timestamp,
         }
+        lead_image_url = extract_lead_image_url(body)
+        if lead_image_url is not None:
+            item["image"] = lead_image_url
         newsletter_name = _entry_newsletter_name(entry)
         if newsletter_name is not None:
             item["authors"] = [{"name": newsletter_name}]
@@ -240,8 +345,8 @@ def _build_json_feed(
         "home_page_url": f"{url}/",
         "feed_url": feed_url,
         "description": description,
-        "icon": f"{url}/logo.png",
-        "favicon": f"{url}/favicon.ico",
+        "icon": custom_icon or f"{url}/logo.png",
+        "favicon": custom_icon or f"{url}/favicon.ico",
         "items": items,
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
@@ -258,6 +363,7 @@ def _render_feed(
     base_url: str,
     entries: list[Entry],
     is_master_feed: bool = False,
+    icon_url: str | None = None,
 ) -> bytes:
     """Render feed metadata and entries in the requested format."""
     if feed_format == "json":
@@ -268,6 +374,7 @@ def _render_feed(
             base_url=base_url,
             entries=entries,
             is_master_feed=is_master_feed,
+            icon_url=icon_url,
         )
 
     fg = _create_feed_generator(
@@ -276,12 +383,13 @@ def _render_feed(
         feed_url=feed_url,
         description=description,
         base_url=base_url,
+        icon_url=icon_url,
     )
     _add_entries_to_feed(fg, entries, is_master_feed=is_master_feed)
 
     if feed_format == "rss":
         return fg.rss_str(pretty=False)
-    return fg.atom_str(pretty=False)
+    return _restore_atom_entry_link_attrs(fg.atom_str(pretty=False), fg)
 
 
 def generate_feed(
@@ -306,6 +414,7 @@ def generate_feed(
     feed_url = _with_format_query(f"{url}/api/feeds/{feed_path_id}", feed_format)
     sender_emails = ", ".join([s.email for s in newsletter.senders])
     description = f"A feed of newsletters from {sender_emails}"
+    icon_url = _validate_http_url(getattr(newsletter, "icon_url", None))
 
     return _render_feed(
         feed_format=feed_format,
@@ -316,6 +425,7 @@ def generate_feed(
         base_url=url,
         entries=entries,
         is_master_feed=False,
+        icon_url=icon_url,
     )
 
 

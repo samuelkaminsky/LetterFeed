@@ -1,6 +1,7 @@
 import re
 from datetime import UTC, datetime
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from pydantic import (
     AfterValidator,
@@ -21,6 +22,9 @@ _INVALID_EMAIL_MSG = "value is not a valid email address"
 _TAG_PATTERN = re.compile(r"^[a-z0-9 _-]+$")
 _MAX_TAGS = 20
 _MAX_TAG_LENGTH = 40
+_MAX_ICON_URL_LENGTH = 500
+_MAX_STRIP_AFTER_TEXT_LENGTH = 200
+_MAX_SUBJECT_STRIP_PREFIX_LENGTH = 120
 
 
 def _validate_sender_email(value: str) -> str:
@@ -95,6 +99,9 @@ class NewsletterBase(BaseModel):
     list_id_filter: str | None = None
     mark_as_read: bool | None = None
     keep_in_folder: bool = False
+    icon_url: str | None = None
+    strip_after_text: str | None = None
+    subject_strip_prefix: str | None = None
 
     @field_validator("slug")
     @classmethod
@@ -155,6 +162,58 @@ class NewsletterBase(BaseModel):
             return None
         stripped = v.strip()
         return stripped or None
+
+    @field_validator("icon_url")
+    @classmethod
+    def validate_icon_url(cls, v: str | None) -> str | None:
+        """Trim optional icon URLs, blanking empties and requiring http(s) <= 500 chars."""
+        if v is None:
+            return None
+        stripped = v.strip()
+        if not stripped:
+            return None
+        if len(stripped) > _MAX_ICON_URL_LENGTH:
+            raise ValueError(
+                f"Icon URL must be at most {_MAX_ICON_URL_LENGTH} characters"
+            )
+        if any(ch.isspace() for ch in stripped):
+            raise ValueError("Icon URL must not contain whitespace")
+        if not stripped.startswith(("http://", "https://")):
+            raise ValueError("Icon URL must start with http:// or https://")
+        parsed = urlsplit(stripped)
+        if not parsed.netloc or not parsed.hostname:
+            raise ValueError("Icon URL must include a valid host")
+        return stripped
+
+    @field_validator("strip_after_text")
+    @classmethod
+    def validate_strip_after_text(cls, v: str | None) -> str | None:
+        """Trim strip_after_text, normalize blanks to None, and enforce max length."""
+        if v is None:
+            return None
+        stripped = v.strip()
+        if not stripped:
+            return None
+        if len(stripped) > _MAX_STRIP_AFTER_TEXT_LENGTH:
+            raise ValueError(
+                f"strip_after_text must be at most {_MAX_STRIP_AFTER_TEXT_LENGTH} characters"
+            )
+        return stripped
+
+    @field_validator("subject_strip_prefix")
+    @classmethod
+    def validate_subject_strip_prefix(cls, v: str | None) -> str | None:
+        """Trim subject_strip_prefix, normalize blanks to None, and enforce max length."""
+        if v is None:
+            return None
+        stripped = v.strip()
+        if not stripped:
+            return None
+        if len(stripped) > _MAX_SUBJECT_STRIP_PREFIX_LENGTH:
+            raise ValueError(
+                f"subject_strip_prefix must be at most {_MAX_SUBJECT_STRIP_PREFIX_LENGTH} characters"
+            )
+        return stripped
 
 
 class NewsletterCreate(NewsletterBase):

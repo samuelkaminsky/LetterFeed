@@ -1,8 +1,10 @@
+import base64
+import binascii
 import html
 import re
 from collections.abc import Mapping
 from email.message import Message
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import nh3
 from bs4 import BeautifulSoup, NavigableString, Tag
@@ -115,6 +117,21 @@ _CANONICAL_LINK_PHRASES = frozenset(
 )
 _CANONICAL_TEXT_EDGE_PUNCT = " \t\r\n.,:;!|·•→↗›»>"
 _MAX_CANONICAL_URL_LENGTH = 2048
+_ALLOWED_INLINE_IMAGE_MIMES = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "image/webp"}
+)
+_MAX_INLINE_IMAGE_BYTES = 256 * 1024
+_MAX_TOTAL_INLINE_IMAGE_BYTES = 1024 * 1024
+_MAX_DATA_IMAGE_URI_LENGTH = 400_000
+_DATA_IMAGE_URI_RE = re.compile(
+    r"^data:(image/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$"
+)
+_ASCII_CTRL_AND_SPACE_RE = re.compile(r"[\x00-\x20]+")
+_ALLOWED_URL_SCHEMES = {"http", "https", "mailto", "data"}
+_SUBJECT_SEP_CHARS = " \t\r\n:-\u2013\u2014|"
+_MIN_LEAD_IMAGE_DIMENSION_PX = 32
+_SKIP_MARKER_PARENTS = frozenset({"script", "style"})
+_NON_REMOVABLE_CONTAINERS = frozenset({"[document]", "html", "body"})
 
 
 def strip_control_chars(value: str) -> str:
@@ -239,6 +256,115 @@ def _is_tracking_pixel(tag: Tag) -> bool:
     return (width is not None and width <= 1) or (height is not None and height <= 1)
 
 
+def _matches_image_magic(mime_type: str, data: bytes) -> bool:
+    """Return True when raw bytes start with the magic header for the MIME type."""
+    if mime_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime_type == "image/gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if mime_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def _has_data_scheme(raw_url: str) -> bool:
+    """Return True when a URL resolves to a data: scheme after stripping ASCII control/space chars."""
+    return _ASCII_CTRL_AND_SPACE_RE.sub("", raw_url).lower().startswith("data:")
+
+
+def _decode_valid_data_image_size(raw_src: str) -> int | None:
+    """Return decoded byte size for a valid bounded raster data:image URI, or None."""
+    if len(raw_src) > _MAX_DATA_IMAGE_URI_LENGTH:
+        return None
+    match = _DATA_IMAGE_URI_RE.match(raw_src)
+    if match is None:
+        return None
+    mime_type, b64_payload = match.group(1), match.group(2)
+    try:
+        decoded = base64.b64decode(b64_payload, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    if not decoded or len(decoded) > _MAX_INLINE_IMAGE_BYTES:
+        return None
+    if not _matches_image_magic(mime_type, decoded):
+        return None
+    return len(decoded)
+
+
+def _is_valid_data_image_uri(raw_src: str) -> bool:
+    """Return True when an img src is a bounded, valid base64 raster data:image URI."""
+    return _decode_valid_data_image_size(raw_src) is not None
+
+
+def _normalize_header_cid(raw_cid: str) -> str:
+    """Normalize a MIME Content-ID header value by trimming whitespace, angle brackets, and case."""
+    return raw_cid.strip().strip("<>").strip().lower()
+
+
+def _normalize_src_cid(raw_src: str) -> str:
+    """Normalize an HTML img src cid: reference by unquoting and trimming angle brackets and case."""
+    stripped = raw_src.strip()
+    if not stripped.lower().startswith("cid:"):
+        return ""
+    return unquote(stripped[4:]).strip().strip("<>").strip().lower()
+
+
+def resolve_cid_images(raw_html: str, msg: Message) -> str:
+    """Inline matching raster cid: image attachments as base64 data URIs within size caps."""
+    if not raw_html or "cid:" not in raw_html.lower():
+        return raw_html
+
+    cid_map: dict[str, tuple[str, bytes]] = {}
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        content_type = part.get_content_type().lower()
+        if content_type not in _ALLOWED_INLINE_IMAGE_MIMES:
+            continue
+        raw_cid = part.get("Content-ID")
+        if raw_cid is None:
+            continue
+        cid = _normalize_header_cid(str(raw_cid))
+        if not cid or cid in cid_map:
+            continue
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, bytes):
+            continue
+        if not payload or len(payload) > _MAX_INLINE_IMAGE_BYTES:
+            continue
+        if not _matches_image_magic(content_type, payload):
+            continue
+        cid_map[cid] = (content_type, payload)
+
+    if not cid_map:
+        return raw_html
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    total_inlined_bytes = 0
+    replaced_any = False
+
+    for img in soup.find_all("img"):
+        if not isinstance(img, Tag):
+            continue
+        src = img.get("src")
+        if not isinstance(src, str):
+            continue
+        cid = _normalize_src_cid(src)
+        if not cid or cid not in cid_map:
+            continue
+        content_type, payload = cid_map[cid]
+        if total_inlined_bytes + len(payload) > _MAX_TOTAL_INLINE_IMAGE_BYTES:
+            break
+        encoded = base64.b64encode(payload).decode("ascii")
+        img["src"] = f"data:{content_type};base64,{encoded}"
+        total_inlined_bytes += len(payload)
+        replaced_any = True
+
+    return str(soup) if replaced_any else raw_html
+
+
 def _is_cid_image(tag: Tag) -> bool:
     """Return True when an img tag references an inline cid: attachment."""
     src = tag.get("src")
@@ -265,29 +391,61 @@ def _strip_invisible_spacers(text: str) -> str:
     return _NBSP_PADDING_RE.sub(" ", cleaned)
 
 
+def _filter_sanitized_attribute(tag: str, attr: str, value: str) -> str | None:
+    """Enforce strict scheme rules on URL attributes as defense-in-depth inside nh3."""
+    if tag == "a" and attr == "href":
+        if _has_data_scheme(value):
+            return None
+        return value
+    if tag == "img" and attr == "src":
+        stripped = value.strip()
+        if _has_data_scheme(stripped):
+            return stripped if _is_valid_data_image_uri(stripped) else None
+        return value
+    return value
+
+
 def _preprocess_html(html_content: str) -> str:
-    """Remove hidden preheaders, unwanted images, spacer padding, and tracking params."""
+    """Remove hidden preheaders, unwanted images, unsafe data URIs, spacers, and tracking params."""
     soup = BeautifulSoup(html_content, "html.parser")
 
     for tag in list(soup.find_all(_HIDDEN_PREHEADER_TAGS)):
         if isinstance(tag, Tag) and not tag.decomposed and _is_hidden_preheader(tag):
             tag.decompose()
 
+    total_data_image_bytes = 0
     for img in list(soup.find_all("img")):
-        if (
-            isinstance(img, Tag)
-            and not img.decomposed
-            and (_is_tracking_pixel(img) or _is_cid_image(img))
-        ):
+        if not isinstance(img, Tag) or img.decomposed:
+            continue
+        if _is_tracking_pixel(img) or _is_cid_image(img):
             img.decompose()
+            continue
+        src = img.get("src")
+        if isinstance(src, str):
+            stripped_src = src.strip()
+            if _has_data_scheme(stripped_src):
+                decoded_size = _decode_valid_data_image_size(stripped_src)
+                if (
+                    decoded_size is not None
+                    and total_data_image_bytes + decoded_size
+                    <= _MAX_TOTAL_INLINE_IMAGE_BYTES
+                ):
+                    total_data_image_bytes += decoded_size
+                    if stripped_src != src:
+                        img["src"] = stripped_src
+                else:
+                    img.decompose()
 
     for anchor in list(soup.find_all("a")):
         if isinstance(anchor, Tag) and not anchor.decomposed:
             href = anchor.get("href")
             if isinstance(href, str):
-                cleaned_href = clean_tracking_params(href)
-                if cleaned_href != href:
-                    anchor["href"] = cleaned_href
+                if _has_data_scheme(href):
+                    del anchor["href"]
+                else:
+                    cleaned_href = clean_tracking_params(href)
+                    if cleaned_href != href:
+                        anchor["href"] = cleaned_href
 
     for node in list(soup.find_all(string=True)):
         if type(node) is not NavigableString or _is_inside_preserved_tag(node):
@@ -298,6 +456,136 @@ def _preprocess_html(html_content: str) -> str:
             node.replace_with(cleaned)
 
     return str(soup)
+
+
+def _is_inside_skipped_marker_tag(node: NavigableString) -> bool:
+    """Return True when a text node resides inside a script or style tag."""
+    return any(
+        isinstance(parent, Tag) and parent.name.lower() in _SKIP_MARKER_PARENTS
+        for parent in node.parents
+    )
+
+
+def _is_effectively_empty_tag(tag: Tag) -> bool:
+    """Return True when a removable container tag has no remaining text or images."""
+    if tag.name.lower() in _NON_REMOVABLE_CONTAINERS:
+        return False
+    if tag.get_text(strip=True):
+        return False
+    return tag.find("img") is None
+
+
+def strip_after_marker(raw_html: str, marker: str | None) -> str:
+    """Truncate HTML content at the first case-insensitive occurrence of a footer marker."""
+    if not raw_html or marker is None:
+        return raw_html
+    needle = marker.strip()
+    if not needle:
+        return raw_html
+
+    marker_re = re.compile(re.escape(needle), re.IGNORECASE)
+    soup = BeautifulSoup(raw_html, "html.parser")
+    matched_node: NavigableString | None = None
+    match_index = -1
+
+    for node in soup.find_all(string=True):
+        if type(node) is not NavigableString or _is_inside_skipped_marker_tag(node):
+            continue
+        match = marker_re.search(str(node))
+        if match is not None:
+            matched_node = node
+            match_index = match.start()
+            break
+
+    if matched_node is None:
+        return raw_html
+
+    ancestors: list[Tag] = []
+    current = matched_node.parent
+    while isinstance(current, Tag) and current is not soup:
+        ancestors.append(current)
+        current = current.parent
+
+    for sibling in list(matched_node.next_siblings):
+        if isinstance(sibling, Tag):
+            sibling.decompose()
+        else:
+            sibling.extract()
+
+    prefix_text = str(matched_node)[:match_index].rstrip()
+    if prefix_text:
+        matched_node.replace_with(NavigableString(prefix_text))
+    else:
+        matched_node.extract()
+
+    for ancestor in ancestors:
+        for sibling in list(ancestor.next_siblings):
+            if isinstance(sibling, Tag):
+                sibling.decompose()
+            else:
+                sibling.extract()
+        if _is_effectively_empty_tag(ancestor):
+            ancestor.decompose()
+
+    return str(soup)
+
+
+def strip_subject_prefix(subject: str, prefix: str | None) -> str:
+    """Strip a leading prefix and trailing separator characters from an email subject."""
+    if not subject or prefix is None:
+        return subject
+    normalized_prefix = prefix.strip()
+    if not normalized_prefix:
+        return subject
+
+    stripped_subject = subject.lstrip()
+    match = re.match(re.escape(normalized_prefix), stripped_subject, re.IGNORECASE)
+    if match is None:
+        return subject
+
+    remainder = stripped_subject[match.end() :].lstrip(_SUBJECT_SEP_CHARS)
+    return remainder if remainder.strip() else subject
+
+
+def extract_lead_image_url(html_content: str | None) -> str | None:
+    """Extract the first eligible HTTP(S) lead image URL from newsletter HTML."""
+    if not html_content or "<img" not in html_content.lower():
+        return None
+
+    soup = BeautifulSoup(html_content, "html.parser")
+    for img in soup.find_all("img"):
+        if not isinstance(img, Tag):
+            continue
+        width = _parse_dimension_px(img.get("width"))
+        height = _parse_dimension_px(img.get("height"))
+        if (width is not None and width <= _MIN_LEAD_IMAGE_DIMENSION_PX) or (
+            height is not None and height <= _MIN_LEAD_IMAGE_DIMENSION_PX
+        ):
+            continue
+
+        src = img.get("src")
+        if not isinstance(src, str):
+            continue
+        candidate = src.strip()
+        if not candidate or any(ch.isspace() for ch in candidate):
+            continue
+
+        cleaned = clean_tracking_params(candidate)
+        try:
+            parts = urlsplit(cleaned)
+        except ValueError:
+            continue
+        if (
+            parts.scheme.lower() not in {"http", "https"}
+            or not parts.netloc
+            or not parts.hostname
+        ):
+            continue
+        if len(cleaned) > _MAX_CANONICAL_URL_LENGTH:
+            continue
+        return cleaned
+
+    return None
 
 
 def html_to_plain_summary(html_content: str, max_length: int = 300) -> str:
@@ -348,4 +636,13 @@ def sanitize_html(raw_html_content: str | None) -> str:
     # Preprocess before nh3 runs because nh3 strips inline `style` (needed to
     # spot hidden preheaders) and disallowed `src` schemes (leaving empty <img>).
     clean_html_str = _preprocess_html(clean_html_str)
-    return nh3.clean(clean_html_str, tags=ALLOWED_TAGS, attributes=ALLOWED_ATTRIBUTES)
+    # `data` is only permitted in url_schemes because _preprocess_html and
+    # _filter_sanitized_attribute strictly restrict it to validated raster
+    # data:image/* URIs on <img src> and never allow it on <a href>.
+    return nh3.clean(
+        clean_html_str,
+        tags=ALLOWED_TAGS,
+        attributes=ALLOWED_ATTRIBUTES,
+        attribute_filter=_filter_sanitized_attribute,
+        url_schemes=_ALLOWED_URL_SCHEMES,
+    )

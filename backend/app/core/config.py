@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     imap_password: str = ""
     imap_port: int = Field(default=993, ge=1, le=65535)
     imap_use_starttls: bool = False
+    imap_idle_enabled: bool = False
     search_folder: str = "INBOX"
     move_to_folder: str | None = None
     mark_as_read: bool = False

@@ -32,6 +32,9 @@ class Newsletter(Base):
     keep_in_folder: Mapped[bool | None] = mapped_column(
         Boolean, nullable=True, default=False
     )
+    icon_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    strip_after_text: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    subject_strip_prefix: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
     senders: Mapped[list["Sender"]] = relationship(
         "Sender",
