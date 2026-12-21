@@ -15,6 +15,7 @@ jest.mock("@/lib/api", () => ({
   processEmails: jest.fn(),
   discoverInboxSenders: jest.fn(),
   backfillNewsletter: jest.fn(),
+  reprocessNewsletter: jest.fn(),
 }))
 
 jest.mock("@/hooks/useAuth")
@@ -206,6 +207,49 @@ describe("Dashboard Page", () => {
     fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
     await waitFor(() => {
       expect(mockedApi.backfillNewsletter).toHaveBeenCalledTimes(1)
+      expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(3)
+    })
+    expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
+  })
+
+  it("reprocesses a newsletter from the card button and refreshes dashboard data", async () => {
+    mockedApi.reprocessNewsletter.mockResolvedValueOnce({
+      checked: 7,
+      updated: 4,
+      ingested: 1,
+      folders_scanned: ["INBOX", "Archive"],
+    })
+
+    render(<HomePage />)
+    await waitFor(() => {
+      expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /^Reprocess$/i }))
+
+    await waitFor(() => {
+      expect(mockedApi.reprocessNewsletter).toHaveBeenCalledWith("nl-1")
+      expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(2)
+    })
+
+    // Edit dialog reprocess keeps edit dialog open and refreshes data
+    mockedApi.reprocessNewsletter.mockResolvedValueOnce({
+      checked: 5,
+      updated: 2,
+      ingested: 0,
+      folders_scanned: ["INBOX"],
+    })
+    fireEvent.click(screen.getByRole("button", { name: /Edit Newsletter/i }))
+    await waitFor(() => {
+      expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
+    await waitFor(() => {
+      expect(mockedApi.reprocessNewsletter).toHaveBeenLastCalledWith("nl-1", {
+        days: 30,
+        limit: 25,
+      })
       expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(3)
     })
     expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()

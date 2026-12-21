@@ -41,6 +41,7 @@ from app.core.sync_status import (
 )
 from app.crud.entries import (
     bump_metadata_version,
+    clear_latest_timestamp_cache,
     create_entry,
     get_all_entries_for_newsletter,
     get_entry_by_message_id,
@@ -60,6 +61,7 @@ from app.schemas.newsletters import (
     BackfillResponse,
     NewsletterCreate,
     ReextractResponse,
+    ReprocessResponse,
 )
 from app.schemas.settings import Settings
 from app.services.feed_generator import generate_feed, generate_master_feed
@@ -1380,6 +1382,224 @@ def discover_inbox_senders(
     )
 
 
+def _invalidate_newsletter_feed_caches(db: Session, newsletter: Newsletter) -> None:
+    """Clear cached feeds and bump metadata version for a newsletter and related feeds."""
+    clear_latest_timestamp_cache()
+    delete_cached_feed(db, newsletter.id)
+    delete_cached_feed(db, "master")
+    if newsletter.tags:
+        for raw_tag in newsletter.tags.split(","):
+            tag = raw_tag.strip().lower()
+            if tag:
+                delete_cached_feed(db, f"tag:{tag}")
+    bump_metadata_version(db)
+
+
+def reprocess_newsletter_emails(
+    db: Session,
+    newsletter_id: str,
+    days: int = 30,
+    limit: int = 25,
+) -> ReprocessResponse:
+    """Re-fetch recent emails from search and archive folders to update or ingest entries."""
+    newsletter = get_newsletter_by_identifier(db, identifier=newsletter_id)
+    if newsletter is None:
+        raise LookupError("Newsletter not found")
+
+    settings = get_settings(db, with_password=True)
+    if not _is_configured(settings):
+        raise ValueError("IMAP settings are not configured.")
+
+    if not newsletter.senders:
+        return ReprocessResponse(checked=0, updated=0, ingested=0, folders_scanned=[])
+
+    sender_map: dict[str, list[Newsletter]] = {
+        sender.email.lower(): [newsletter] for sender in newsletter.senders
+    }
+    search_folder = newsletter.search_folder or settings.search_folder
+    explicit_move_folder = newsletter.move_to_folder or settings.move_to_folder
+    since_dt = datetime.now(UTC) - timedelta(days=days)
+    since_str = _format_imap_since_date(since_dt)
+
+    mail: imaplib.IMAP4 | None = None
+    try:
+        mail = open_imap_connection(
+            settings.imap_server,
+            port=settings.imap_port,
+            use_starttls=settings.imap_use_starttls,
+            timeout=30,
+        )
+        mail.login(settings.imap_username, settings.imap_password or "")
+        send_client_id(mail)
+    except Exception as exc:
+        logger.error(
+            f"Failed to connect to IMAP server during reprocess for newsletter_id={newsletter.id}: {exc}",
+            exc_info=True,
+        )
+        _close_imap_connection(mail)
+        raise RuntimeError(f"Failed to connect to IMAP server: {exc}") from exc
+
+    checked = 0
+    updated = 0
+    ingested = 0
+    folders_scanned: list[str] = []
+    select_errors: list[str] = []
+    seen_message_ids: set[str] = set()
+
+    try:
+        candidate_folders: list[str] = [search_folder]
+        if not newsletter.keep_in_folder:
+            if explicit_move_folder and explicit_move_folder not in candidate_folders:
+                candidate_folders.append(explicit_move_folder)
+            elif not explicit_move_folder:
+                detected_archive = _find_archive_folder(mail)
+                if detected_archive and detected_archive not in candidate_folders:
+                    candidate_folders.append(detected_archive)
+
+        for folder in candidate_folders:
+            if updated + ingested >= limit:
+                break
+
+            select_status, select_messages = mail.select(
+                quote_mailbox(folder), readonly=True
+            )
+            if select_status != "OK":
+                logger.warning(
+                    f"Skipping folder '{folder}' during reprocess for newsletter_id={newsletter.id}: "
+                    f"status={select_status}, messages={select_messages}"
+                )
+                select_errors.append(f"Folder '{folder}': status={select_status}")
+                continue
+
+            folders_scanned.append(folder)
+
+            status, messages = mail.uid("SEARCH", f"(SINCE {since_str})")
+            if status != "OK":
+                raise RuntimeError(
+                    f"Failed to search mailbox '{folder}' since {since_str} "
+                    f"(status={status})"
+                )
+
+            ordered_uids = list(reversed(_split_uid_search_response(messages)))
+            for batch_start in range(0, len(ordered_uids), _HEADER_FETCH_BATCH_SIZE):
+                if updated + ingested >= limit:
+                    break
+                batch_uids = ordered_uids[
+                    batch_start : batch_start + _HEADER_FETCH_BATCH_SIZE
+                ]
+                headers_by_uid = (
+                    _fetch_email_headers_batch(mail, batch_uids)
+                    if len(batch_uids) > 1
+                    else {}
+                )
+                for uid in batch_uids:
+                    if updated + ingested >= limit:
+                        break
+                    checked += 1
+                    header_msg = headers_by_uid.get(_normalize_email_id(uid))
+                    if header_msg is None:
+                        header_msg = _fetch_email_headers(mail, uid)
+                    if header_msg is None:
+                        continue
+
+                    sender = email.utils.parseaddr(header_msg.get("From") or "")[
+                        1
+                    ].lower()
+                    if not sender:
+                        continue
+
+                    if not _match_newsletters_for_sender(sender, sender_map):
+                        continue
+
+                    decoded_subject = _decode_header_value(header_msg.get("Subject"))
+                    decoded_list_id = _decode_header_value(header_msg.get("List-Id"))
+                    if not (
+                        _matches_header_filter(
+                            decoded_subject, newsletter.subject_filter
+                        )
+                        and _matches_header_filter(
+                            decoded_list_id, newsletter.list_id_filter
+                        )
+                    ):
+                        continue
+
+                    date_hdr = (header_msg.get("Date") or "").strip()
+                    raw_subject = header_msg.get("Subject") or "(No Subject)"
+                    raw_message_id = (header_msg.get("Message-ID") or "").strip()
+                    message_id = raw_message_id or _synthetic_message_id(
+                        sender, date_hdr, raw_subject
+                    )
+                    if message_id in seen_message_ids:
+                        continue
+                    seen_message_ids.add(message_id)
+
+                    msg = _fetch_full_email(mail, uid)
+                    if msg is None:
+                        continue
+
+                    subject = _decode_header_value(msg.get("Subject") or raw_subject)
+                    body = _get_email_body(msg)
+                    entry_url = extract_canonical_url(body, msg)
+                    received_at = _parse_received_at(msg.get("Date"))
+                    entry_body = _prepare_entry_body(body, newsletter, subject, sender)
+
+                    existing = get_entry_by_message_id(db, message_id, newsletter.id)
+                    if existing is not None:
+                        try:
+                            existing.subject = subject
+                            existing.body = entry_body
+                            existing.url = entry_url
+                            if received_at is not None:
+                                existing.received_at = received_at
+                            db.commit()
+                            updated += 1
+                        except Exception as exc:
+                            db.rollback()
+                            logger.error(
+                                f"Failed to update entry id={existing.id} during reprocess "
+                                f"for newsletter_id={newsletter.id}: {exc}",
+                                exc_info=True,
+                            )
+                    else:
+                        entry_schema = EntryCreate(
+                            subject=subject,
+                            body=entry_body,
+                            message_id=message_id,
+                            received_at=received_at,
+                            url=entry_url,
+                        )
+                        new_entry = create_entry(
+                            db, entry_schema, newsletter.id, sanitize=False
+                        )
+                        if new_entry is not None:
+                            ingested += 1
+    except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError) as exc:
+        logger.error(
+            f"IMAP error during reprocess for newsletter_id={newsletter.id}: {exc}",
+            exc_info=True,
+        )
+        raise RuntimeError(f"IMAP reprocess failed: {exc}") from exc
+    finally:
+        _close_imap_connection(mail)
+        if updated > 0 or ingested > 0:
+            _invalidate_newsletter_feed_caches(db, newsletter)
+
+    if not folders_scanned:
+        detail = (
+            "; ".join(select_errors)
+            if select_errors
+            else f"Failed to select folder '{search_folder}'"
+        )
+        raise RuntimeError(f"IMAP reprocess failed: {detail}")
+
+    return ReprocessResponse(
+        checked=checked,
+        updated=updated,
+        ingested=ingested,
+        folders_scanned=folders_scanned,
+    )
+
+
 def reextract_newsletter_entries(db: Session, newsletter_id: str) -> ReextractResponse:
     """Re-run readability extraction and sanitization on all stored entries."""
     newsletter = get_newsletter_by_identifier(db, identifier=newsletter_id)
@@ -1414,14 +1634,7 @@ def reextract_newsletter_entries(db: Session, newsletter_id: str) -> ReextractRe
         except Exception:
             db.rollback()
             raise
-        delete_cached_feed(db, newsletter.id)
-        delete_cached_feed(db, "master")
-        if newsletter.tags:
-            for raw_tag in newsletter.tags.split(","):
-                tag = raw_tag.strip().lower()
-                if tag:
-                    delete_cached_feed(db, f"tag:{tag}")
-        bump_metadata_version(db)
+        _invalidate_newsletter_feed_caches(db, newsletter)
 
     return ReextractResponse(
         processed=processed,

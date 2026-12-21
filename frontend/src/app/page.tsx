@@ -10,6 +10,7 @@ import {
   getSettings,
   getImapFolders,
   getSyncStatus,
+  reprocessNewsletter,
   updateNewsletter,
   type DiscoveredSender,
   type Newsletter,
@@ -63,6 +64,7 @@ function LetterFeedApp() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [editingNewsletter, setEditingNewsletter] = useState<Newsletter | null>(null)
   const [entriesNewsletter, setEntriesNewsletter] = useState<Newsletter | null>(null)
+  const [reprocessingNewsletterId, setReprocessingNewsletterId] = useState<string | null>(null)
 
   const foldersLoadedRef = useRef(false)
   const foldersInFlightRef = useRef<Promise<void> | null>(null)
@@ -214,6 +216,25 @@ function LetterFeedApp() {
     }
   }
 
+  const handleReprocessNewsletter = async (newsletter: Newsletter) => {
+    if (reprocessingNewsletterId !== null) return
+    setReprocessingNewsletterId(newsletter.id)
+    try {
+      const result = await reprocessNewsletter(newsletter.id)
+      toast.success(
+        `Reprocessed ${newsletter.name}: ${result.updated} updated, ${result.ingested} added (checked ${result.checked}).`
+      )
+      void fetchData()
+    } catch (error) {
+      console.error("Failed to reprocess newsletter feed:", error)
+      if (!isToastedError(error)) {
+        toast.error(error instanceof Error ? error.message : "Failed to reprocess feed.")
+      }
+    } finally {
+      setReprocessingNewsletterId(null)
+    }
+  }
+
   if (isLoading) {
     return <LoadingSpinner />
   }
@@ -246,6 +267,8 @@ function LetterFeedApp() {
             onEditNewsletter={openEditDialog}
             onToggleActive={handleToggleActive}
             onViewEntries={setEntriesNewsletter}
+            onReprocess={handleReprocessNewsletter}
+            reprocessingNewsletterId={reprocessingNewsletterId}
             isAuthEnabled={isAuthEnabled}
             masterFeedToken={settings?.master_feed_token}
           />
@@ -273,6 +296,7 @@ function LetterFeedApp() {
             fetchData()
           }}
           onBackfillSuccess={fetchData}
+          onReprocessSuccess={fetchData}
         />
 
         <DiscoverDialog

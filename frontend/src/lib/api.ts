@@ -47,6 +47,13 @@ export interface BackfillResponse {
     skipped_existing: number;
 }
 
+export interface ReprocessResponse {
+    checked: number;
+    updated: number;
+    ingested: number;
+    folders_scanned: string[];
+}
+
 export interface PreviewExtractResponse {
     raw_sanitized: string;
     extracted: string;
@@ -424,6 +431,26 @@ export async function backfillNewsletter(
             }),
         },
         "Failed to backfill newsletter emails"
+    );
+}
+
+export async function reprocessNewsletter(
+    id: string,
+    options: { days?: number; limit?: number } = {}
+): Promise<ReprocessResponse> {
+    return fetcher<ReprocessResponse>(
+        `${API_BASE_URL}/newsletters/${encodeURIComponent(id)}/reprocess`,
+        {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+                days: options.days ?? 30,
+                limit: options.limit ?? 25,
+            }),
+        },
+        "Failed to reprocess newsletter feed"
     );
 }
 

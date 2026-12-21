@@ -14,6 +14,7 @@ jest.mock("@/lib/api", () => ({
   deleteNewsletter: jest.fn(),
   rotateNewsletterId: jest.fn(),
   backfillNewsletter: jest.fn(),
+  reprocessNewsletter: jest.fn(),
 }))
 
 jest.mock("sonner", () => ({
@@ -517,6 +518,100 @@ describe("NewsletterDialog", () => {
         expect(handleSuccess).not.toHaveBeenCalled()
         expect(handleOpenChange).not.toHaveBeenCalled()
       })
+    })
+
+    it("reprocesses feed from IMAP, disables actions while in flight, and keeps dialog open", async () => {
+      let resolveReprocess!: (value: api.ReprocessResponse) => void
+      const handleReprocessSuccess = jest.fn()
+      mockedApi.reprocessNewsletter.mockImplementationOnce(
+        () =>
+          new Promise<api.ReprocessResponse>((resolve) => {
+            resolveReprocess = resolve
+          })
+      )
+
+      render(
+        <NewsletterDialog
+          newsletter={mockNewsletter}
+          isOpen={true}
+          folderOptions={["INBOX", "Archive"]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+          onReprocessSuccess={handleReprocessSuccess}
+        />
+      )
+
+      const daysInput = screen.getByLabelText("Reprocess Days")
+      const limitInput = screen.getByLabelText("Reprocess Max Emails")
+      expect(daysInput).toHaveValue(30)
+      expect(limitInput).toHaveValue(25)
+
+      fireEvent.change(daysInput, { target: { value: "45" } })
+      fireEvent.change(limitInput, { target: { value: "60" } })
+      fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
+
+      expect(screen.getByRole("button", { name: /Reprocessing\.\.\./i })).toBeDisabled()
+      expect(screen.getByRole("button", { name: /Save Changes/i })).toBeDisabled()
+      expect(screen.getByRole("button", { name: /Backfill Recent Emails/i })).toBeDisabled()
+
+      resolveReprocess({
+        checked: 10,
+        updated: 6,
+        ingested: 2,
+        folders_scanned: ["INBOX", "Archive"],
+      })
+
+      await waitFor(() => {
+        expect(mockedApi.reprocessNewsletter).toHaveBeenCalledWith("1", {
+          days: 45,
+          limit: 60,
+        })
+        expect(mockedToast.success).toHaveBeenCalledWith(
+          "Reprocess complete: updated 6, added 2 (checked 10)."
+        )
+        expect(handleReprocessSuccess).toHaveBeenCalledTimes(1)
+        expect(handleSuccess).not.toHaveBeenCalled()
+        expect(handleOpenChange).not.toHaveBeenCalled()
+      })
+    })
+
+    it("validates reprocess days and max emails bounds before calling API", async () => {
+      render(
+        <NewsletterDialog
+          newsletter={mockNewsletter}
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      fireEvent.change(screen.getByLabelText("Reprocess Days"), { target: { value: "91" } })
+      fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
+      expect(mockedApi.reprocessNewsletter).not.toHaveBeenCalled()
+      expect(mockedToast.error).toHaveBeenCalledWith(
+        "Reprocess days must be a whole number between 1 and 90."
+      )
+
+      fireEvent.change(screen.getByLabelText("Reprocess Days"), { target: { value: "30" } })
+      fireEvent.change(screen.getByLabelText("Reprocess Max Emails"), { target: { value: "101" } })
+      fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
+      expect(mockedApi.reprocessNewsletter).not.toHaveBeenCalled()
+      expect(mockedToast.error).toHaveBeenCalledWith(
+        "Reprocess max emails must be a whole number between 1 and 100."
+      )
+    })
+
+    it("hides the Reprocess Feed section in add mode", () => {
+      render(
+        <NewsletterDialog
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+      expect(screen.queryByText("Reprocess Feed from IMAP")).not.toBeInTheDocument()
     })
   })
 })

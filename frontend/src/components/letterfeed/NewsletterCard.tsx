@@ -4,7 +4,19 @@ import { useState } from "react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Rss, Mail, ExternalLink, Edit, Copy, Check, Pause, Play, FileText } from "lucide-react"
+import {
+  Rss,
+  Mail,
+  ExternalLink,
+  Edit,
+  Copy,
+  Check,
+  Pause,
+  Play,
+  FileText,
+  RefreshCw,
+  Loader2,
+} from "lucide-react"
 import { Newsletter, getFeedUrl, type FeedFormat } from "@/lib/api"
 import { formatDateTime, normalizeTags } from "@/lib/utils"
 import { toast } from "sonner"
@@ -21,6 +33,8 @@ interface NewsletterCardProps {
   onEdit: (newsletter: Newsletter) => void
   onToggleActive?: (newsletter: Newsletter) => void
   onViewEntries?: (newsletter: Newsletter) => void
+  onReprocess?: (newsletter: Newsletter) => void
+  isReprocessing?: boolean
   isAuthEnabled?: boolean
 }
 
@@ -29,6 +43,8 @@ export function NewsletterCard({
   onEdit,
   onToggleActive,
   onViewEntries,
+  onReprocess,
+  isReprocessing = false,
   isAuthEnabled = true,
 }: NewsletterCardProps) {
   const [format, setFormat] = useState<FeedFormat>("atom")
@@ -180,17 +196,36 @@ export function NewsletterCard({
           </div>
         </div>
 
-        {onViewEntries && (
-          <div className="mt-auto pt-1 flex justify-end">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => onViewEntries(newsletter)}
-              className="h-8 text-xs"
-            >
-              <FileText className="w-3.5 h-3.5 mr-1.5" />
-              Entries
-            </Button>
+        {(onReprocess || onViewEntries) && (
+          <div className="mt-auto pt-1 flex flex-wrap justify-end gap-2">
+            {onReprocess && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => onReprocess(newsletter)}
+                disabled={isReprocessing}
+                className="h-8 text-xs"
+                title="Re-fetch recent emails from IMAP and rebuild entries with current settings"
+              >
+                {isReprocessing ? (
+                  <Loader2 className="w-3.5 h-3.5 mr-1.5 motion-safe:animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
+                )}
+                {isReprocessing ? "Reprocessing..." : "Reprocess"}
+              </Button>
+            )}
+            {onViewEntries && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => onViewEntries(newsletter)}
+                className="h-8 text-xs"
+              >
+                <FileText className="w-3.5 h-3.5 mr-1.5" />
+                Entries
+              </Button>
+            )}
           </div>
         )}
       </CardContent>

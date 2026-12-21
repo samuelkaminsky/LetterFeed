@@ -15,6 +15,7 @@ import {
   Newsletter,
   type NewsletterCreate,
   backfillNewsletter,
+  reprocessNewsletter,
   createNewsletter,
   updateNewsletter,
   deleteNewsletter,
@@ -42,6 +43,7 @@ interface NewsletterDialogProps {
   onOpenChange: (isOpen: boolean) => void
   onSuccess: () => void
   onBackfillSuccess?: () => void
+  onReprocessSuccess?: () => void
 }
 
 const toMarkAsReadOption = (value?: boolean | null): MarkAsReadOption => {
@@ -98,6 +100,7 @@ export function NewsletterDialog({
   onOpenChange,
   onSuccess,
   onBackfillSuccess,
+  onReprocessSuccess,
 }: NewsletterDialogProps) {
   const isEditMode = !!newsletter
   const [formData, setFormData] = useState(() => getInitialState(newsletter, initialValues))
@@ -108,9 +111,12 @@ export function NewsletterDialog({
   const [backfillDays, setBackfillDays] = useState("7")
   const [backfillLimit, setBackfillLimit] = useState("10")
   const [isBackfilling, setIsBackfilling] = useState(false)
+  const [reprocessDays, setReprocessDays] = useState("30")
+  const [reprocessLimit, setReprocessLimit] = useState("25")
+  const [isReprocessing, setIsReprocessing] = useState(false)
   const [touchedEmails, setTouchedEmails] = useState<boolean[]>([])
 
-  const isBusy = isSubmitting || isRotating || isBackfilling
+  const isBusy = isSubmitting || isRotating || isBackfilling || isReprocessing
 
   // Reset the form whenever the dialog opens or the edited newsletter / prefill changes.
   // Done during render (React's "adjusting state on prop change" pattern)
@@ -131,6 +137,9 @@ export function NewsletterDialog({
       setBackfillDays("7")
       setBackfillLimit("10")
       setIsBackfilling(false)
+      setReprocessDays("30")
+      setReprocessLimit("25")
+      setIsReprocessing(false)
       setTouchedEmails([])
     }
   }
@@ -283,6 +292,45 @@ export function NewsletterDialog({
       }
     } finally {
       setIsBackfilling(false)
+    }
+  }
+
+  const handleReprocess = async () => {
+    if (!isEditMode) return
+    const parsedDays = reprocessDays.trim() === "" ? Number.NaN : Number(reprocessDays)
+    const parsedLimit = reprocessLimit.trim() === "" ? Number.NaN : Number(reprocessLimit)
+    if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 90) {
+      toast.error("Reprocess days must be a whole number between 1 and 90.")
+      return
+    }
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+      toast.error("Reprocess max emails must be a whole number between 1 and 100.")
+      return
+    }
+
+    setIsReprocessing(true)
+    try {
+      const result = await reprocessNewsletter(newsletter.id, {
+        days: parsedDays,
+        limit: parsedLimit,
+      })
+      toast.success(
+        `Reprocess complete: updated ${result.updated}, added ${result.ingested} (checked ${result.checked}).`
+      )
+      if (onReprocessSuccess) {
+        onReprocessSuccess()
+      } else if (onBackfillSuccess) {
+        onBackfillSuccess()
+      } else {
+        onSuccess()
+      }
+    } catch (error) {
+      console.error("Failed to reprocess newsletter feed:", error)
+      if (!isToastedError(error)) {
+        toast.error(error instanceof Error ? error.message : "Failed to reprocess feed.")
+      }
+    } finally {
+      setIsReprocessing(false)
     }
   }
 
@@ -590,6 +638,60 @@ export function NewsletterDialog({
                   className="h-8 text-xs ml-auto"
                 >
                   {isBackfilling ? "Backfilling..." : "Backfill Recent Emails"}
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {isEditMode && (
+            <div className="space-y-2 border-t border-border pt-3">
+              <div className="space-y-1">
+                <h4 className="text-sm font-medium">Reprocess Feed from IMAP</h4>
+                <p className="text-xs text-muted-foreground">
+                  Re-fetch recent emails from your search and archive folders to rebuild existing entries with current settings and import missing ones.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="space-y-1 w-28">
+                  <Label htmlFor="reprocess-days" className="text-xs">
+                    Reprocess Days
+                  </Label>
+                  <Input
+                    id="reprocess-days"
+                    type="number"
+                    min={1}
+                    max={90}
+                    value={reprocessDays}
+                    onChange={(e) => setReprocessDays(e.target.value)}
+                    disabled={isBusy}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="space-y-1 w-32">
+                  <Label htmlFor="reprocess-limit" className="text-xs">
+                    Reprocess Max Emails
+                  </Label>
+                  <Input
+                    id="reprocess-limit"
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={reprocessLimit}
+                    onChange={(e) => setReprocessLimit(e.target.value)}
+                    disabled={isBusy}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleReprocess}
+                  disabled={isBusy}
+                  className="h-8 text-xs ml-auto"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
+                  {isReprocessing ? "Reprocessing..." : "Reprocess Feed"}
                 </Button>
               </div>
             </div>
