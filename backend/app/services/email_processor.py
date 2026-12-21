@@ -1512,6 +1512,18 @@ def _invalidate_newsletter_feed_caches(db: Session, newsletter: Newsletter) -> N
     bump_metadata_version(db)
 
 
+@dataclass(frozen=True)
+class _ReprocessCandidate:
+    """Matched IMAP email header candidate queued for reprocessing."""
+
+    folder: str
+    uid: bytes
+    message_id: str
+    raw_subject: str
+    sender: str
+    received_at: datetime | None
+
+
 def reprocess_newsletter_emails(
     db: Session,
     newsletter_id: str,
@@ -1563,6 +1575,8 @@ def reprocess_newsletter_emails(
     folders_scanned: list[str] = []
     select_errors: list[str] = []
     seen_message_ids: set[str] = set()
+    candidates: list[_ReprocessCandidate] = []
+    current_selected_folder: str | None = None
 
     try:
         candidate_folders: list[str] = [search_folder]
@@ -1574,10 +1588,9 @@ def reprocess_newsletter_emails(
                 if detected_archive and detected_archive not in candidate_folders:
                     candidate_folders.append(detected_archive)
 
+        # Pass 1: scan headers across ALL candidate folders so newer archived
+        # emails are never starved when older messages remain in search_folder.
         for folder in candidate_folders:
-            if updated + ingested >= limit:
-                break
-
             select_status, select_messages = mail.select(
                 quote_mailbox(folder), readonly=True
             )
@@ -1589,13 +1602,15 @@ def reprocess_newsletter_emails(
                 select_errors.append(f"Folder '{folder}': status={select_status}")
                 continue
 
+            current_selected_folder = folder
             folders_scanned.append(folder)
 
             ordered_uids = _search_newsletter_uids_since(
                 mail, folder, since_str, sender_patterns
             )
+            folder_matches = 0
             for batch_start in range(0, len(ordered_uids), _HEADER_FETCH_BATCH_SIZE):
-                if updated + ingested >= limit:
+                if folder_matches >= limit:
                     break
                 batch_uids = ordered_uids[
                     batch_start : batch_start + _HEADER_FETCH_BATCH_SIZE
@@ -1606,7 +1621,7 @@ def reprocess_newsletter_emails(
                     else {}
                 )
                 for uid in batch_uids:
-                    if updated + ingested >= limit:
+                    if folder_matches >= limit:
                         break
                     checked += 1
                     header_msg = headers_by_uid.get(_normalize_email_id(uid))
@@ -1645,50 +1660,108 @@ def reprocess_newsletter_emails(
                     if message_id in seen_message_ids:
                         continue
                     seen_message_ids.add(message_id)
-
-                    msg = _fetch_full_email(mail, uid)
-                    if msg is None:
-                        continue
-
-                    subject = _decode_header_value(msg.get("Subject") or raw_subject)
-                    entry_subject = strip_subject_prefix(
-                        subject, newsletter.subject_strip_prefix
-                    )
-                    body = _get_email_body(msg)
-                    entry_url = extract_canonical_url(body, msg)
-                    received_at = _parse_received_at(msg.get("Date"))
-                    entry_body = _prepare_entry_body(body, newsletter, subject, sender)
-
-                    existing = get_entry_by_message_id(db, message_id, newsletter.id)
-                    if existing is not None:
-                        try:
-                            existing.subject = entry_subject
-                            existing.body = entry_body
-                            existing.url = entry_url
-                            if received_at is not None:
-                                existing.received_at = received_at
-                            db.commit()
-                            updated += 1
-                        except Exception as exc:
-                            db.rollback()
-                            logger.error(
-                                f"Failed to update entry id={existing.id} during reprocess "
-                                f"for newsletter_id={newsletter.id}: {exc}",
-                                exc_info=True,
-                            )
-                    else:
-                        entry_schema = EntryCreate(
-                            subject=entry_subject,
-                            body=entry_body,
+                    candidates.append(
+                        _ReprocessCandidate(
+                            folder=folder,
+                            uid=uid,
                             message_id=message_id,
-                            received_at=received_at,
-                            url=entry_url,
+                            raw_subject=raw_subject,
+                            sender=sender,
+                            received_at=_parse_optional_date(date_hdr),
                         )
-                        new_entry = create_entry(
-                            db, entry_schema, newsletter.id, sanitize=False
+                    )
+                    folder_matches += 1
+
+        # Sort matched candidates globally newest-first across all folders.
+        candidates.sort(
+            key=lambda item: (
+                item.received_at is not None,
+                item.received_at or datetime.min,
+            ),
+            reverse=True,
+        )
+        selected_candidates = candidates[:limit]
+
+        # Group by folder, processing the currently selected folder first to
+        # avoid an unnecessary extra SELECT round-trip.
+        candidates_by_folder: dict[str, list[_ReprocessCandidate]] = {}
+        for candidate in selected_candidates:
+            candidates_by_folder.setdefault(candidate.folder, []).append(candidate)
+
+        fetch_folder_order = list(candidates_by_folder.keys())
+        if (
+            current_selected_folder in candidates_by_folder
+            and fetch_folder_order[0] != current_selected_folder
+        ):
+            fetch_folder_order.remove(current_selected_folder)
+            fetch_folder_order.insert(0, current_selected_folder)
+
+        # Pass 2: fetch full bodies for the top `limit` newest candidates and
+        # update existing entries or ingest missing ones.
+        for folder in fetch_folder_order:
+            if folder != current_selected_folder:
+                select_status, select_messages = mail.select(
+                    quote_mailbox(folder), readonly=True
+                )
+                if select_status != "OK":
+                    logger.warning(
+                        f"Failed to re-select folder '{folder}' during reprocess fetch "
+                        f"for newsletter_id={newsletter.id}: status={select_status}, "
+                        f"messages={select_messages}"
+                    )
+                    continue
+                current_selected_folder = folder
+
+            for candidate in candidates_by_folder[folder]:
+                msg = _fetch_full_email(mail, candidate.uid)
+                if msg is None:
+                    continue
+
+                subject = _decode_header_value(
+                    msg.get("Subject") or candidate.raw_subject
+                )
+                entry_subject = strip_subject_prefix(
+                    subject, newsletter.subject_strip_prefix
+                )
+                body = _get_email_body(msg)
+                entry_url = extract_canonical_url(body, msg)
+                received_at = _parse_received_at(msg.get("Date"))
+                entry_body = _prepare_entry_body(
+                    body, newsletter, subject, candidate.sender
+                )
+
+                existing = get_entry_by_message_id(
+                    db, candidate.message_id, newsletter.id
+                )
+                if existing is not None:
+                    try:
+                        existing.subject = entry_subject
+                        existing.body = entry_body
+                        existing.url = entry_url
+                        if received_at is not None:
+                            existing.received_at = received_at
+                        db.commit()
+                        updated += 1
+                    except Exception as exc:
+                        db.rollback()
+                        logger.error(
+                            f"Failed to update entry id={existing.id} during reprocess "
+                            f"for newsletter_id={newsletter.id}: {exc}",
+                            exc_info=True,
                         )
-                        if new_entry is not None:
-                            ingested += 1
+                else:
+                    entry_schema = EntryCreate(
+                        subject=entry_subject,
+                        body=entry_body,
+                        message_id=candidate.message_id,
+                        received_at=received_at,
+                        url=entry_url,
+                    )
+                    new_entry = create_entry(
+                        db, entry_schema, newsletter.id, sanitize=False
+                    )
+                    if new_entry is not None:
+                        ingested += 1
     except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError) as exc:
         logger.error(
             f"IMAP error during reprocess for newsletter_id={newsletter.id}: {exc}",
