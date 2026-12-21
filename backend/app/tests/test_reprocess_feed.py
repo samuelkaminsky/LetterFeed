@@ -382,3 +382,116 @@ def test_reprocess_uses_imap_from_search_and_falls_back_safely(
     assert "FROM" in fallback_queries[0]
     assert "FROM" not in fallback_queries[1]
     assert fallback_queries[1].startswith("(SINCE ")
+
+
+def test_reprocess_prioritizes_newest_emails_across_inbox_and_archive(
+    db_session: Session,
+) -> None:
+    """Reprocess picks the newest emails globally across INBOX and Archive when limit is reached."""
+    _configure_imap_settings(
+        db_session, search_folder="INBOX", move_to_folder="Archive"
+    )
+    nl = create_newsletter(
+        db_session,
+        NewsletterCreate(
+            name="Patreon",
+            sender_emails=["bingo@updates.patreon.com"],
+            extract_content=False,
+        ),
+    )
+    assert nl is not None
+
+    # Pre-existing blank entry for the newest email (sitting in Archive)
+    newest_entry = create_entry(
+        db_session,
+        EntryCreate(
+            subject="Newest Archived Post",
+            body="<div><table><tbody><tr></tr></tbody></table></div>",
+            message_id="<newest-archive@updates.patreon.com>",
+        ),
+        nl.id,
+        sanitize=False,
+    )
+
+    old_inbox_1 = _make_email_bytes(
+        sender="bingo@updates.patreon.com",
+        subject="Old Inbox 1",
+        message_id="<old-1@updates.patreon.com>",
+        date_header="Mon, 14 Dec 2026 05:00:00 +0000",
+        html_body="<p>Old inbox body 1</p>",
+    )
+    old_inbox_2 = _make_email_bytes(
+        sender="bingo@updates.patreon.com",
+        subject="Old Inbox 2",
+        message_id="<old-2@updates.patreon.com>",
+        date_header="Thu, 17 Dec 2026 05:00:00 +0000",
+        html_body="<p>Old inbox body 2</p>",
+    )
+    newest_archive = _make_email_bytes(
+        sender="bingo@updates.patreon.com",
+        subject="Newest Archived Post",
+        message_id="<newest-archive@updates.patreon.com>",
+        date_header="Mon, 21 Dec 2026 05:06:14 +0000",
+        html_body='<td style="font-size:0px"><div style="font-size:16px">Restored Patreon body</div></td>',
+    )
+
+    folder_messages: dict[str, dict[str, bytes]] = {
+        '"INBOX"': {"101": old_inbox_1, "102": old_inbox_2},
+        '"Archive"': {"201": newest_archive},
+    }
+    selected_folder: dict[str, str] = {"current": ""}
+
+    mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    mock_mail.capabilities = ("IMAP4REV1",)
+
+    def fake_select(mailbox: str, readonly: bool = False) -> tuple[str, list[bytes]]:
+        assert readonly is True
+        selected_folder["current"] = mailbox
+        return ("OK", [b"1"])
+
+    def fake_uid(command: str, *args: str) -> tuple[str, list[object]]:
+        cmd = command.upper()
+        msgs = folder_messages[selected_folder["current"]]
+        if cmd == "SEARCH":
+            return ("OK", [" ".join(msgs.keys()).encode("ascii")])
+        if cmd == "FETCH":
+            uid_set, spec = args
+            out: list[object] = []
+            for uid in uid_set.split(","):
+                raw = msgs[uid]
+                if spec == _FULL_BODY_FETCH_SPEC:
+                    out.append((f"{uid} (UID {uid} BODY[])".encode("ascii"), raw))
+                else:
+                    header_block = raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+                    out.append(
+                        (
+                            f"{uid} (UID {uid} BODY[HEADER])".encode("ascii"),
+                            header_block,
+                        )
+                    )
+            return ("OK", out)
+        raise AssertionError(f"Unexpected UID command: {command} {args}")
+
+    mock_mail.select.side_effect = fake_select
+    mock_mail.uid.side_effect = fake_uid
+
+    # limit=2 with 2 older emails in INBOX and 1 newer email in Archive:
+    # MUST update the newest email from Archive + ingest Old Inbox 2 (Dec 17), skipping Old Inbox 1 (Dec 14).
+    with patch(
+        "app.services.email_processor.open_imap_connection", return_value=mock_mail
+    ):
+        result = reprocess_newsletter_emails(db_session, nl.id, days=30, limit=2)
+
+    assert result.folders_scanned == ["INBOX", "Archive"]
+    assert result.updated == 1
+    assert result.ingested == 1
+
+    entries = {e.message_id: e for e in get_entries_by_newsletter(db_session, nl.id)}
+    assert set(entries.keys()) == {
+        "<newest-archive@updates.patreon.com>",
+        "<old-2@updates.patreon.com>",
+    }
+    assert entries["<newest-archive@updates.patreon.com>"].id == newest_entry.id
+    assert "Restored Patreon body" in (
+        entries["<newest-archive@updates.patreon.com>"].body or ""
+    )
