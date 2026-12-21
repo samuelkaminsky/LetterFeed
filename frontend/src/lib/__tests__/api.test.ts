@@ -6,6 +6,7 @@ import {
   deleteNewsletter,
   rotateNewsletterId,
   backfillNewsletter,
+  reprocessNewsletter,
   getNewsletterEntries,
   deleteNewsletterEntry,
   previewExtractHtml,
@@ -548,6 +549,33 @@ describe("API Functions", () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ days: 30, limit: 25 }),
+        credentials: "same-origin",
+      })
+    })
+
+    it("reprocesses newsletter emails with default and custom options", async () => {
+      const response = {
+        checked: 8,
+        updated: 5,
+        ingested: 2,
+        folders_scanned: ["INBOX", "Archive"],
+      }
+      mockFetch(response)
+
+      await expect(reprocessNewsletter("nl/1")).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/nl%2F1/reprocess`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ days: 30, limit: 25 }),
+        credentials: "same-origin",
+      })
+
+      mockFetch(response)
+      await expect(reprocessNewsletter("nl-1", { days: 60, limit: 50 })).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/nl-1/reprocess`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ days: 60, limit: 50 }),
         credentials: "same-origin",
       })
     })

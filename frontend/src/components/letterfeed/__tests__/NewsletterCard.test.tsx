@@ -169,4 +169,32 @@ describe("NewsletterCard", () => {
     )
     expect(screen.getByRole("button", { name: /Resume Newsletter/i })).toBeInTheDocument()
   })
+
+  it("renders Reprocess button, invokes onReprocess, and disables while reprocessing", () => {
+    const handleReprocess = jest.fn()
+    const { rerender } = render(
+      <NewsletterCard
+        newsletter={mockNewsletter}
+        onEdit={jest.fn()}
+        onReprocess={handleReprocess}
+      />
+    )
+
+    const reprocessBtn = screen.getByRole("button", { name: /Reprocess/i })
+    expect(reprocessBtn).toBeEnabled()
+    fireEvent.click(reprocessBtn)
+    expect(handleReprocess).toHaveBeenCalledTimes(1)
+    expect(handleReprocess).toHaveBeenCalledWith(mockNewsletter)
+
+    rerender(
+      <NewsletterCard
+        newsletter={mockNewsletter}
+        onEdit={jest.fn()}
+        onReprocess={handleReprocess}
+        isReprocessing={true}
+      />
+    )
+    const busyBtn = screen.getByRole("button", { name: /Reprocessing\.\.\./i })
+    expect(busyBtn).toBeDisabled()
+  })
 })

@@ -266,3 +266,19 @@ class ReextractResponse(BaseModel):
     processed: int
     updated: int
     failed: int
+
+
+class ReprocessRequest(BaseModel):
+    """Request body for reprocessing recent emails for a newsletter from IMAP."""
+
+    days: int = Field(default=30, ge=1, le=90)
+    limit: int = Field(default=25, ge=1, le=100)
+
+
+class ReprocessResponse(BaseModel):
+    """Response body summarizing an IMAP feed reprocess run."""
+
+    checked: int
+    updated: int
+    ingested: int
+    folders_scanned: list[str]

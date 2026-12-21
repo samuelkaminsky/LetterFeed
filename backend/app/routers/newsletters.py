@@ -36,10 +36,13 @@ from app.schemas.newsletters import (
     PreviewExtractRequest,
     PreviewExtractResponse,
     ReextractResponse,
+    ReprocessRequest,
+    ReprocessResponse,
 )
 from app.services.email_processor import (
     backfill_newsletter_emails,
     reextract_newsletter_entries,
+    reprocess_newsletter_emails,
 )
 
 logger = get_logger(__name__)
@@ -292,6 +295,33 @@ def backfill_newsletter(
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
         logger.error(f"IMAP backfill failed for newsletter_id={newsletter_id}: {exc}")
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.post(
+    "/newsletters/{newsletter_id}/reprocess",
+    response_model=ReprocessResponse,
+)
+def reprocess_newsletter(
+    newsletter_id: str,
+    payload: ReprocessRequest = Body(default_factory=ReprocessRequest),
+    db: Session = Depends(get_db),
+) -> ReprocessResponse:
+    """Re-fetch recent emails from IMAP to update existing entries and import missing ones."""
+    logger.info(
+        f"Request to reprocess newsletter_id={newsletter_id} "
+        f"(days={payload.days}, limit={payload.limit})"
+    )
+    try:
+        return reprocess_newsletter_emails(
+            db, newsletter_id, days=payload.days, limit=payload.limit
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        logger.error(f"IMAP reprocess failed for newsletter_id={newsletter_id}: {exc}")
         raise HTTPException(status_code=502, detail=str(exc))
 
 

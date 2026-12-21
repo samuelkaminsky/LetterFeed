@@ -30,6 +30,8 @@ interface NewsletterListProps {
   onEditNewsletter: (newsletter: Newsletter) => void
   onToggleActive?: (newsletter: Newsletter) => void
   onViewEntries?: (newsletter: Newsletter) => void
+  onReprocess?: (newsletter: Newsletter) => void
+  reprocessingNewsletterId?: string | null
   isAuthEnabled?: boolean
   masterFeedToken?: string | null
 }
@@ -70,6 +72,8 @@ export function NewsletterList({
   onEditNewsletter,
   onToggleActive,
   onViewEntries,
+  onReprocess,
+  reprocessingNewsletterId,
   isAuthEnabled = true,
   masterFeedToken,
 }: NewsletterListProps) {
@@ -285,6 +289,8 @@ export function NewsletterList({
               onEdit={onEditNewsletter}
               onToggleActive={onToggleActive}
               onViewEntries={onViewEntries}
+              onReprocess={onReprocess}
+              isReprocessing={reprocessingNewsletterId === newsletter.id}
               isAuthEnabled={isAuthEnabled}
             />
           ))}
