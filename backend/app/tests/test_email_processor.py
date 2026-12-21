@@ -1862,7 +1862,9 @@ def test_backfill_newsletter_emails_readonly_newest_first_filters_and_limit(
         res = backfill_newsletter_emails(db_session, nl.id, days=7, limit=1)
 
     mock_mail.select.assert_called_once_with('"INBOX"', readonly=True)
-    mock_mail.uid.assert_any_call("SEARCH", "(SINCE 13-Dec-2026)")
+    mock_mail.uid.assert_any_call(
+        "SEARCH", '(SINCE 13-Dec-2026 FROM "news@example.com")'
+    )
     mock_mail.expunge.assert_not_called()
     mock_mail.logout.assert_called_once()
     # Checked newest-first: 50 (wrong sender), 40 (wrong subject), 30 (dup), 20 (ingested -> hits limit=1)
@@ -1881,9 +1883,10 @@ def test_backfill_newsletter_emails_readonly_newest_first_filters_and_limit(
     ):
         backfill_newsletter_emails(db_session, nl.id)
 
-    # Search error raises RuntimeError and still logs out cleanly
+    # Search error (both FROM and fallback SINCE fail) raises RuntimeError and logs out cleanly
     mock_mail.logout.reset_mock()
-    mock_mail.uid.side_effect = [("NO", [b"Bad search"])]
+    mock_mail.uid.side_effect = None
+    mock_mail.uid.return_value = ("NO", [b"Bad search"])
     with (
         patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail),
         pytest.raises(RuntimeError, match="Failed to search"),

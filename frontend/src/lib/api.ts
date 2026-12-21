@@ -292,7 +292,11 @@ async function fetcher<T>(
 
         const response = await fetch(url, fetchOptions);
         if (!response.ok) {
-            let errorText = `${errorMessagePrefix}: ${response.statusText}`;
+            const statusFallback =
+                response.status === 504 || response.status === 524
+                    ? `Request timed out (HTTP ${response.status})`
+                    : response.statusText || `HTTP ${response.status}`;
+            let errorText = `${errorMessagePrefix}: ${statusFallback}`;
             try {
                 const errorData: unknown = await response.json();
                 const detail = extractErrorDetail(errorData);
