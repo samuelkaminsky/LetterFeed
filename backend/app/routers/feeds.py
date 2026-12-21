@@ -14,6 +14,7 @@ from app.core.logging import get_logger
 from app.crud.entries import (
     get_latest_entry_timestamp_cached,
     get_latest_entry_timestamp_for_newsletters,
+    get_metadata_updated_at,
 )
 from app.crud.feed_cache import (
     compute_feed_etag,
@@ -73,16 +74,34 @@ def _accepts_gzip(accept_encoding: str | None) -> bool:
     return False
 
 
+def _effective_last_modified(latest_timestamp: datetime | None) -> datetime | None:
+    """Return the later of the latest entry timestamp and the last metadata/reprocess bump."""
+    meta_updated = get_metadata_updated_at()
+    if latest_timestamp is None:
+        return meta_updated
+    latest_utc = _to_utc(latest_timestamp)
+    if meta_updated is None:
+        return latest_utc
+    return max(latest_utc, _to_utc(meta_updated))
+
+
 def _not_modified(
     latest_timestamp: datetime | None,
     etag: str,
     if_none_match: str | None,
     if_modified_since: str | None,
 ) -> bool:
-    """Return True if the client's cached copy is still current (send 304)."""
-    if if_none_match and _etag_matches(if_none_match, etag):
-        logger.debug("Feed unmodified (ETag match), returning 304")
-        return True
+    """Return True if the client's cached copy is still current (send 304).
+
+    Per RFC 9110 §13.1.3, when ``If-None-Match`` is present it takes precedence
+    and ``If-Modified-Since`` MUST be ignored so an ETag change (such as a feed
+    reprocess or metadata edit) never falsely returns 304.
+    """
+    if if_none_match:
+        if _etag_matches(if_none_match, etag):
+            logger.debug("Feed unmodified (ETag match), returning 304")
+            return True
+        return False
 
     if if_modified_since and latest_timestamp:
         try:
@@ -131,9 +150,10 @@ def _conditional_feed_response(
 ) -> Response:
     """Serve a feed with ETag/If-Modified-Since handling and DB/memory caching."""
     etag = compute_feed_etag(cache_key, latest_timestamp)
-    headers = _feed_headers(etag, latest_timestamp, auth_enabled=auth_enabled)
+    effective_last_modified = _effective_last_modified(latest_timestamp)
+    headers = _feed_headers(etag, effective_last_modified, auth_enabled=auth_enabled)
 
-    if _not_modified(latest_timestamp, etag, if_none_match, if_modified_since):
+    if _not_modified(effective_last_modified, etag, if_none_match, if_modified_since):
         return Response(status_code=304, headers=headers)
 
     cached_feed: str | bytes | None = get_cached_feed(db, cache_key, etag)

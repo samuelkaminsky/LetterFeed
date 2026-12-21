@@ -174,6 +174,7 @@ def clear_latest_timestamp_cache() -> None:
 # still produce a fresh ETag and bust cached feeds. Like the caches above, this
 # is process-local and assumes a single worker (see clear_latest_timestamp_cache).
 _metadata_version = secrets.token_hex(8)
+_metadata_updated_at: datetime | None = None
 _metadata_version_lock = threading.Lock()
 _metadata_persist_lock = threading.Lock()
 
@@ -182,6 +183,12 @@ def get_metadata_version() -> str:
     """Return the current newsletter-metadata version token."""
     with _metadata_version_lock:
         return _metadata_version
+
+
+def get_metadata_updated_at() -> datetime | None:
+    """Return the UTC timestamp of the last metadata/reprocess bump, if any."""
+    with _metadata_version_lock:
+        return _metadata_updated_at
 
 
 def init_metadata_version_from_db(db: Session) -> str:
@@ -207,11 +214,13 @@ def init_metadata_version_from_db(db: Session) -> str:
 
 def bump_metadata_version(db: Session | None = None) -> str:
     """Invalidate feed ETags after a newsletter or settings metadata change."""
-    global _metadata_version
+    global _metadata_version, _metadata_updated_at
     with _metadata_persist_lock:
         new_version = secrets.token_hex(8)
+        now = datetime.now(UTC)
         with _metadata_version_lock:
             _metadata_version = new_version
+            _metadata_updated_at = now
         if db is not None:
             try:
                 db_settings = db.query(SettingsModel).first()

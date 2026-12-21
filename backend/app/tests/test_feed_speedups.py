@@ -86,6 +86,18 @@ def test_last_modified_and_if_modified_since(client: TestClient, db_session: Ses
     response_etag = client.get(f"/feeds/{newsletter_id}", headers=headers_etag)
     assert response_etag.status_code == 304
 
+    # 6. Per RFC 9110 §13.1.3, after a metadata/reprocess bump changes the ETag,
+    # sending stale If-None-Match alongside matching If-Modified-Since MUST return 200.
+    from app.crud.entries import bump_metadata_version
+
+    bump_metadata_version(db_session)
+    response_reprocessed = client.get(
+        f"/feeds/{newsletter_id}",
+        headers={"If-None-Match": etag, "If-Modified-Since": last_modified},
+    )
+    assert response_reprocessed.status_code == 200
+    assert response_reprocessed.headers.get("ETag") != etag
+
 
 def test_in_memory_cache_layer(client: TestClient, db_session: Session):
     """Test that the in-memory cache layer gets populated on a feed request."""
