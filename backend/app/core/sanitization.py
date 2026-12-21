@@ -70,13 +70,58 @@ _ZERO_WIDTH_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u034f\u00ad]
 _NBSP_PADDING_RE = re.compile(r"(?:\u00a0\s*){3,}")
 _HIDDEN_PREHEADER_TAGS = frozenset({"div", "span", "p", "td"})
 _PRESERVE_WHITESPACE_PARENTS = frozenset({"script", "style", "pre", "code"})
-_HIDDEN_STYLE_RE = re.compile(
+_NON_PREHEADER_DESCENDANT_TAGS = frozenset(
+    {
+        "table",
+        "tr",
+        "td",
+        "th",
+        "div",
+        "p",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "ul",
+        "ol",
+        "li",
+        "blockquote",
+        "pre",
+        "figure",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "main",
+        "a",
+    }
+)
+# CSS declarations that unconditionally hide an element and its entire subtree.
+_SUBTREE_HIDDEN_STYLE_RE = re.compile(
     r"(?:^|;)\s*(?:"
     r"display\s*:\s*none(?:\s*!important)?(?:\s*;|$)"
-    r"|visibility\s*:\s*hidden(?:\s*!important)?(?:\s*;|$)"
     r"|opacity\s*:\s*(?:0(?:\.0+)?|\.0+)(?:\s*!important)?(?:\s*;|$)"
+    r")",
+    re.IGNORECASE,
+)
+# CSS declarations commonly used on leaf preheaders, but also used on MJML /
+# responsive email layout wrappers (e.g. `td style="font-size:0px"` wrapping
+# visible `<div>`, `<table>`, or `<img>` children). Only treat as hidden when
+# the element does not wrap structural/visible content.
+_SOFT_HIDDEN_STYLE_RE = re.compile(
+    r"(?:^|;)\s*(?:"
+    r"visibility\s*:\s*hidden(?:\s*!important)?(?:\s*;|$)"
     r"|max-height\s*:\s*(?:0(?:\.0+)?|\.0+)(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|$)"
     r"|font-size\s*:\s*(?:0(?:\.0+)?|\.0+)(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|$)"
+    r")",
+    re.IGNORECASE,
+)
+_VISIBLE_OVERRIDE_STYLE_RE = re.compile(
+    r"(?:^|;)\s*(?:"
+    r"visibility\s*:\s*visible(?:\s*!important)?(?:\s*;|$)"
+    r"|font-size\s*:\s*(?!(?:0(?:\.0+)?|\.0+)(?:px|pt|em|rem|%)?(?:\s*!important)?(?:\s*;|$))[^;]+"
     r")",
     re.IGNORECASE,
 )
@@ -371,10 +416,35 @@ def _is_cid_image(tag: Tag) -> bool:
     return isinstance(src, str) and src.strip().lower().startswith("cid:")
 
 
+def _has_visible_content_descendant(tag: Tag) -> bool:
+    """Return True when a tag wraps structural content, non-tracking images, or visible CSS overrides."""
+    for child in tag.find_all(True):
+        if not isinstance(child, Tag):
+            continue
+        child_name = child.name.lower()
+        if child_name in _NON_PREHEADER_DESCENDANT_TAGS:
+            return True
+        if child_name == "img" and not _is_tracking_pixel(child):
+            return True
+        child_style = child.get("style")
+        if (
+            isinstance(child_style, str)
+            and _VISIBLE_OVERRIDE_STYLE_RE.search(child_style) is not None
+        ):
+            return True
+    return False
+
+
 def _is_hidden_preheader(tag: Tag) -> bool:
     """Return True when a block/inline element is hidden via inline CSS."""
     style = tag.get("style")
-    return isinstance(style, str) and _HIDDEN_STYLE_RE.search(style) is not None
+    if not isinstance(style, str):
+        return False
+    if _SUBTREE_HIDDEN_STYLE_RE.search(style) is not None:
+        return True
+    if _SOFT_HIDDEN_STYLE_RE.search(style) is not None:
+        return not _has_visible_content_descendant(tag)
+    return False
 
 
 def _is_inside_preserved_tag(node: NavigableString) -> bool:
