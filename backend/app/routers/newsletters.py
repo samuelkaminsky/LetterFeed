@@ -123,6 +123,9 @@ def export_newsletters(db: Session = Depends(get_db)) -> NewsletterExportPayload
             list_id_filter=nl.list_id_filter,
             mark_as_read=nl.mark_as_read,
             keep_in_folder=bool(nl.keep_in_folder),
+            icon_url=nl.icon_url,
+            strip_after_text=nl.strip_after_text,
+            subject_strip_prefix=nl.subject_strip_prefix,
         )
         for nl in newsletters
     ]

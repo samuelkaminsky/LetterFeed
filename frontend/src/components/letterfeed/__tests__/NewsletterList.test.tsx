@@ -231,4 +231,49 @@ describe("NewsletterList", () => {
     fireEvent.change(sortSelect, { target: { value: "entries" } })
     expect(getOrder()).toEqual(["Beta Finance", "Alpha Tech", "Gamma Digest"])
   })
+
+  it("filters stale newsletters using the Stale status filter", () => {
+    const staleDate = new Date(Date.now() - 45 * 86_400_000).toISOString()
+    const recentDate = new Date(Date.now() - 2 * 86_400_000).toISOString()
+    const items: Newsletter[] = [
+      {
+        ...mockNewsletters[0],
+        id: "stale-active",
+        name: "Stale Active",
+        is_active: true,
+        last_received_at: staleDate,
+      },
+      {
+        ...mockNewsletters[1],
+        id: "stale-paused",
+        name: "Stale Paused",
+        is_active: false,
+        last_received_at: staleDate,
+      },
+      {
+        ...mockNewsletters[2],
+        id: "fresh-active",
+        name: "Fresh Active",
+        is_active: true,
+        last_received_at: recentDate,
+      },
+      {
+        ...mockNewsletters[0],
+        id: "never-received",
+        name: "Never Received",
+        is_active: true,
+        last_received_at: null,
+      },
+    ]
+
+    render(<NewsletterList newsletters={items} onEditNewsletter={() => {}} />)
+
+    const staleBtn = screen.getByRole("button", { name: "Stale" })
+    fireEvent.click(staleBtn)
+    expect(staleBtn).toHaveAttribute("aria-pressed", "true")
+    expect(screen.getByText("Stale Active")).toBeInTheDocument()
+    expect(screen.queryByText("Stale Paused")).not.toBeInTheDocument()
+    expect(screen.queryByText("Fresh Active")).not.toBeInTheDocument()
+    expect(screen.queryByText("Never Received")).not.toBeInTheDocument()
+  })
 })

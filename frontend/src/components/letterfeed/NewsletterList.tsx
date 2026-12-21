@@ -3,20 +3,21 @@
 import { useState } from "react"
 import { Check, Copy, Search } from "lucide-react"
 import { getTagFeedUrl, type FeedFormat, type Newsletter } from "@/lib/api"
-import { normalizeTags } from "@/lib/utils"
+import { isNewsletterStale, normalizeTags } from "@/lib/utils"
 import { toAbsoluteUrl, useOrigin } from "@/hooks/useOrigin"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { NewsletterCard } from "./NewsletterCard"
 import { toast } from "sonner"
 
-type StatusFilter = "all" | "active" | "paused"
+type StatusFilter = "all" | "active" | "paused" | "stale"
 type SortOption = "name" | "recent" | "entries"
 
 const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "active", label: "Active" },
   { value: "paused", label: "Paused" },
+  { value: "stale", label: "Stale" },
 ]
 
 const FEED_FORMATS: { value: FeedFormat; label: string }[] = [
@@ -100,6 +101,7 @@ export function NewsletterList({
     .filter((newsletter) => {
       if (statusFilter === "active" && !newsletter.is_active) return false
       if (statusFilter === "paused" && newsletter.is_active) return false
+      if (statusFilter === "stale" && !isNewsletterStale(newsletter)) return false
       if (effectiveSelectedTag) {
         const lowerSelected = effectiveSelectedTag.toLowerCase()
         const hasTag = normalizeTags(newsletter.tags).some(

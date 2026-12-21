@@ -29,7 +29,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { isToastedError, isValidEmail, normalizeTags } from "@/lib/utils"
+import { isToastedError, isValidEmail, isValidHttpUrl, normalizeTags } from "@/lib/utils"
 import { toast } from "sonner"
 
 type MarkAsReadOption = "default" | "true" | "false"
@@ -70,6 +70,9 @@ const getInitialState = (
       tags: newsletter.tags ? newsletter.tags.join(", ") : "",
       subject_filter: newsletter.subject_filter || "",
       list_id_filter: newsletter.list_id_filter || "",
+      icon_url: newsletter.icon_url || "",
+      strip_after_text: newsletter.strip_after_text || "",
+      subject_strip_prefix: newsletter.subject_strip_prefix || "",
     }
   }
   return {
@@ -88,6 +91,9 @@ const getInitialState = (
     tags: initialValues?.tags ? initialValues.tags.join(", ") : "",
     subject_filter: initialValues?.subject_filter ?? "",
     list_id_filter: initialValues?.list_id_filter ?? "",
+    icon_url: initialValues?.icon_url ?? "",
+    strip_after_text: initialValues?.strip_after_text ?? "",
+    subject_strip_prefix: initialValues?.subject_strip_prefix ?? "",
   }
 }
 
@@ -206,6 +212,12 @@ export function NewsletterDialog({
       }
     }
 
+    const trimmedIconUrl = formData.icon_url.trim()
+    if (trimmedIconUrl && (trimmedIconUrl.length > 500 || !isValidHttpUrl(trimmedIconUrl))) {
+      toast.error("Feed Icon URL must be a valid http:// or https:// URL (max 500 characters).")
+      return
+    }
+
     const markAsReadValue =
       formData.mark_as_read === "true"
         ? true
@@ -226,6 +238,9 @@ export function NewsletterDialog({
       tags: normalizeTags(formData.tags.split(",")),
       subject_filter: formData.subject_filter.trim() || null,
       list_id_filter: formData.list_id_filter.trim() || null,
+      icon_url: trimmedIconUrl || null,
+      strip_after_text: formData.strip_after_text.trim() || null,
+      subject_strip_prefix: formData.subject_strip_prefix.trim() || null,
     }
 
     setIsSubmitting(true)
@@ -564,6 +579,51 @@ export function NewsletterDialog({
               placeholder="e.g. news.example.com"
               disabled={isBusy}
             />
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="icon_url">Feed Icon URL (optional)</Label>
+            <Input
+              id="icon_url"
+              type="url"
+              value={formData.icon_url}
+              onChange={(e) => setFormData((prev) => ({ ...prev, icon_url: e.target.value }))}
+              placeholder="https://example.com/favicon.ico"
+              maxLength={500}
+              disabled={isBusy}
+            />
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="strip_after_text">Footer Cutoff Text (optional)</Label>
+            <Input
+              id="strip_after_text"
+              value={formData.strip_after_text}
+              onChange={(e) => setFormData((prev) => ({ ...prev, strip_after_text: e.target.value }))}
+              placeholder="e.g. Forwarded this email?"
+              maxLength={200}
+              aria-describedby="strip-after-text-hint"
+              disabled={isBusy}
+            />
+            <p id="strip-after-text-hint" className="text-xs text-muted-foreground">
+              Content from this phrase onward is stripped from each entry.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="subject_strip_prefix">Subject Prefix to Strip (optional)</Label>
+            <Input
+              id="subject_strip_prefix"
+              value={formData.subject_strip_prefix}
+              onChange={(e) => setFormData((prev) => ({ ...prev, subject_strip_prefix: e.target.value }))}
+              placeholder="e.g. [Weekly Digest]"
+              maxLength={120}
+              aria-describedby="subject-strip-prefix-hint"
+              disabled={isBusy}
+            />
+            <p id="subject-strip-prefix-hint" className="text-xs text-muted-foreground">
+              Leading prefix is trimmed from entry titles.
+            </p>
           </div>
 
           <div className="flex items-center space-x-2">

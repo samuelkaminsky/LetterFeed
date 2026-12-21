@@ -539,4 +539,56 @@ describe("SettingsDialog", () => {
       expect(handleSuccess).toHaveBeenCalledTimes(2)
     })
   })
+
+  it("renders IMAP IDLE toggle, submits updated value, and respects locked_fields", async () => {
+    mockedApi.updateSettings.mockResolvedValueOnce({
+      ...mockSettings,
+      imap_idle_enabled: true,
+    })
+
+    const { rerender } = render(
+      <SettingsDialog
+        settings={{ ...mockSettings, locked_fields: [] }}
+        folderOptions={mockFolderOptions}
+        isOpen={true}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+
+    const idleCheckbox = screen.getByLabelText(/Enable IMAP IDLE \(instant push\)/i)
+    expect(idleCheckbox).toHaveAttribute("id", "imap_idle_enabled")
+    expect(idleCheckbox).not.toBeChecked()
+    expect(idleCheckbox).toBeEnabled()
+
+    fireEvent.click(idleCheckbox)
+    expect(idleCheckbox).toBeChecked()
+
+    fireEvent.click(screen.getByRole("button", { name: /Save Settings/i }))
+    await waitFor(() => {
+      expect(mockedApi.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          imap_idle_enabled: true,
+        })
+      )
+    })
+
+    rerender(
+      <SettingsDialog
+        settings={{
+          ...mockSettings,
+          imap_idle_enabled: true,
+          locked_fields: ["imap_idle_enabled"],
+        }}
+        folderOptions={mockFolderOptions}
+        isOpen={true}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+
+    const lockedIdleCheckbox = screen.getByLabelText(/Enable IMAP IDLE \(instant push\)/i)
+    expect(lockedIdleCheckbox).toBeChecked()
+    expect(lockedIdleCheckbox).toBeDisabled()
+  })
 })

@@ -197,4 +197,77 @@ describe("NewsletterCard", () => {
     const busyBtn = screen.getByRole("button", { name: /Reprocessing\.\.\./i })
     expect(busyBtn).toBeDisabled()
   })
+
+  it("renders custom feed icon for valid http(s) URL, falls back on error, and retries when URL changes", () => {
+    const withIcon: Newsletter = {
+      ...mockNewsletter,
+      icon_url: "https://example.com/favicon.ico",
+    }
+    const { container, rerender } = render(
+      <NewsletterCard newsletter={withIcon} onEdit={jest.fn()} />
+    )
+
+    const img = container.querySelector("img")
+    expect(img).toBeInTheDocument()
+    expect(img).toHaveAttribute("src", "https://example.com/favicon.ico")
+    expect(img).toHaveAttribute("referrerpolicy", "no-referrer")
+
+    // Trigger image error -> falls back to Rss icon
+    fireEvent.error(img!)
+    expect(container.querySelector("img")).not.toBeInTheDocument()
+
+    // Changing icon_url resets error state without needing useEffect
+    rerender(
+      <NewsletterCard
+        newsletter={{ ...mockNewsletter, icon_url: "https://example.com/new-icon.png" }}
+        onEdit={jest.fn()}
+      />
+    )
+    const nextImg = container.querySelector("img")
+    expect(nextImg).toBeInTheDocument()
+    expect(nextImg).toHaveAttribute("src", "https://example.com/new-icon.png")
+  })
+
+  it("ignores non-http(s) icon_url values", () => {
+    const { container } = render(
+      <NewsletterCard
+        newsletter={{ ...mockNewsletter, icon_url: "javascript:alert(1)" }}
+        onEdit={jest.fn()}
+      />
+    )
+    expect(container.querySelector("img")).not.toBeInTheDocument()
+  })
+
+  it("renders Stale badge only for active newsletters older than 30 days", () => {
+    const oldDate = new Date(Date.now() - 35 * 86_400_000).toISOString()
+    const recentDate = new Date(Date.now() - 5 * 86_400_000).toISOString()
+
+    const { rerender } = render(
+      <NewsletterCard
+        newsletter={{ ...mockNewsletter, is_active: true, last_received_at: oldDate }}
+        onEdit={jest.fn()}
+      />
+    )
+    const staleBadge = screen.getByText("Stale")
+    expect(staleBadge).toBeInTheDocument()
+    expect(staleBadge).toHaveAttribute("title", "No new issues received in over 30 days")
+
+    // Paused newsletter should not show Stale
+    rerender(
+      <NewsletterCard
+        newsletter={{ ...mockNewsletter, is_active: false, last_received_at: oldDate }}
+        onEdit={jest.fn()}
+      />
+    )
+    expect(screen.queryByText("Stale")).not.toBeInTheDocument()
+
+    // Recent active newsletter should not show Stale
+    rerender(
+      <NewsletterCard
+        newsletter={{ ...mockNewsletter, is_active: true, last_received_at: recentDate }}
+        onEdit={jest.fn()}
+      />
+    )
+    expect(screen.queryByText("Stale")).not.toBeInTheDocument()
+  })
 })

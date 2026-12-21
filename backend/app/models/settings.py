@@ -15,6 +15,9 @@ class Settings(Base):
     imap_use_starttls: Mapped[bool | None] = mapped_column(
         Boolean, default=False, nullable=True
     )
+    imap_idle_enabled: Mapped[bool | None] = mapped_column(
+        Boolean, default=False, nullable=True
+    )
     imap_username: Mapped[str | None] = mapped_column(String, nullable=True, default="")
     imap_password: Mapped[str | None] = mapped_column(String, nullable=True)
     search_folder: Mapped[str | None] = mapped_column(

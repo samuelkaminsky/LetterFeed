@@ -9,6 +9,7 @@ from sqlalchemy.engine import make_url
 from app.core.auth import protected_route
 from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine
+from app.core.imap_idle import start_imap_idle_watcher, stop_imap_idle_watcher
 from app.core.logging import get_logger, setup_logging
 from app.core.scheduler import scheduler, start_scheduler_with_interval
 from app.core.security import CSRFProtectionMiddleware, SecurityHeadersMiddleware
@@ -57,7 +58,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         init_sync_status_from_db(db)
 
     start_scheduler_with_interval()
+    start_imap_idle_watcher()
     yield
+    stop_imap_idle_watcher()
     if scheduler.running:
         logger.info("Shutting down scheduler...")
         scheduler.shutdown(wait=True)

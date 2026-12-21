@@ -95,6 +95,7 @@ const toFormState = (settings: AppSettings): SettingsCreate => ({
   imap_server: settings.imap_server,
   imap_port: settings.imap_port ?? 993,
   imap_use_starttls: settings.imap_use_starttls ?? false,
+  imap_idle_enabled: settings.imap_idle_enabled ?? false,
   imap_username: settings.imap_username,
   imap_password: "",
   search_folder: settings.search_folder,
@@ -381,6 +382,19 @@ export function SettingsDialog({
               />
               <Label htmlFor="imap-use-starttls" className="text-sm font-normal">
                 Use STARTTLS
+              </Label>
+            </div>
+            <div className="flex items-center space-x-2">
+              <Checkbox
+                id="imap_idle_enabled"
+                checked={currentSettings.imap_idle_enabled ?? false}
+                onCheckedChange={(checked) =>
+                  handleSettingsChange("imap_idle_enabled", !!checked)
+                }
+                disabled={isSaving || settings.locked_fields.includes("imap_idle_enabled")}
+              />
+              <Label htmlFor="imap_idle_enabled" className="text-sm font-normal">
+                Enable IMAP IDLE (instant push)
               </Label>
             </div>
             <div className="space-y-2">
