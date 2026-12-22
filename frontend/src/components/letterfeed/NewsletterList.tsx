@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { Check, Copy, Search } from "lucide-react"
+import { Check, CheckSquare, Copy, Pause, Play, Search, Trash2 } from "lucide-react"
 import { getTagFeedUrl, type FeedFormat, type Newsletter } from "@/lib/api"
 import { isNewsletterStale, normalizeTags } from "@/lib/utils"
 import { toAbsoluteUrl, useOrigin } from "@/hooks/useOrigin"
@@ -32,6 +32,8 @@ interface NewsletterListProps {
   onToggleActive?: (newsletter: Newsletter) => void
   onViewEntries?: (newsletter: Newsletter) => void
   onReprocess?: (newsletter: Newsletter) => void
+  onBulkToggleActive?: (newsletters: Newsletter[], active: boolean) => Promise<void> | void
+  onBulkDelete?: (newsletters: Newsletter[]) => Promise<void> | void
   reprocessingNewsletterId?: string | null
   isAuthEnabled?: boolean
   masterFeedToken?: string | null
@@ -74,6 +76,8 @@ export function NewsletterList({
   onToggleActive,
   onViewEntries,
   onReprocess,
+  onBulkToggleActive,
+  onBulkDelete,
   reprocessingNewsletterId,
   isAuthEnabled = true,
   masterFeedToken,
@@ -85,6 +89,10 @@ export function NewsletterList({
   const [selectedTag, setSelectedTag] = useState<string | null>(null)
   const [tagFormat, setTagFormat] = useState<FeedFormat>("atom")
   const [copiedTag, setCopiedTag] = useState(false)
+  const [isSelectionMode, setIsSelectionMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [isConfirmingBulkDelete, setIsConfirmingBulkDelete] = useState(false)
+  const [isBulkActionRunning, setIsBulkActionRunning] = useState(false)
 
   if (newsletters.length === 0) {
     return <div className="grid gap-4 sm:grid-cols-1 md:grid-cols-2 lg:grid-cols-3" />
@@ -122,6 +130,72 @@ export function NewsletterList({
       }
       return a.name.localeCompare(b.name)
     })
+
+  const newsletterIdSet = new Set(newsletters.map((item) => item.id))
+  const effectiveSelectedIds = selectedIds.filter((id) => newsletterIdSet.has(id))
+  const selectedIdSet = new Set(effectiveSelectedIds)
+  const selectedNewsletters = newsletters.filter((item) => selectedIdSet.has(item.id))
+  const selectedCount = selectedNewsletters.length
+  const allVisibleSelected =
+    filteredNewsletters.length > 0 &&
+    filteredNewsletters.every((item) => selectedIdSet.has(item.id))
+
+  const handleToggleSelectionMode = () => {
+    if (isSelectionMode) {
+      setIsSelectionMode(false)
+      setSelectedIds([])
+      setIsConfirmingBulkDelete(false)
+    } else {
+      setIsSelectionMode(true)
+    }
+  }
+
+  const handleToggleSelectNewsletter = (newsletter: Newsletter) => {
+    setSelectedIds((prev) => {
+      const validPrev = prev.filter((id) => newsletterIdSet.has(id))
+      return validPrev.includes(newsletter.id)
+        ? validPrev.filter((id) => id !== newsletter.id)
+        : [...validPrev, newsletter.id]
+    })
+    setIsConfirmingBulkDelete(false)
+  }
+
+  const handleSelectAllVisible = () => {
+    const visibleIds = filteredNewsletters.map((item) => item.id)
+    setSelectedIds((prev) =>
+      Array.from(new Set([...prev.filter((id) => newsletterIdSet.has(id)), ...visibleIds]))
+    )
+    setIsConfirmingBulkDelete(false)
+  }
+
+  const handleClearSelection = () => {
+    setSelectedIds([])
+    setIsConfirmingBulkDelete(false)
+  }
+
+  const handleBulkToggleActive = async (active: boolean) => {
+    if (!onBulkToggleActive || selectedNewsletters.length === 0 || isBulkActionRunning) return
+    setIsBulkActionRunning(true)
+    setIsConfirmingBulkDelete(false)
+    try {
+      await onBulkToggleActive(selectedNewsletters, active)
+      setSelectedIds([])
+    } finally {
+      setIsBulkActionRunning(false)
+    }
+  }
+
+  const handleBulkDelete = async () => {
+    if (!onBulkDelete || selectedNewsletters.length === 0 || isBulkActionRunning) return
+    setIsBulkActionRunning(true)
+    try {
+      await onBulkDelete(selectedNewsletters)
+      setSelectedIds([])
+      setIsConfirmingBulkDelete(false)
+    } finally {
+      setIsBulkActionRunning(false)
+    }
+  }
 
   const handleCopyTagFeedUrl = async () => {
     if (!effectiveSelectedTag) return
@@ -209,8 +283,120 @@ export function NewsletterList({
               <option value="recent">Most Recent</option>
               <option value="entries">Most Entries</option>
             </select>
+            <Button
+              type="button"
+              variant={isSelectionMode ? "default" : "outline"}
+              size="sm"
+              aria-pressed={isSelectionMode}
+              onClick={handleToggleSelectionMode}
+              disabled={isBulkActionRunning}
+              className="h-9 text-xs shrink-0"
+            >
+              <CheckSquare className="w-3.5 h-3.5 mr-1.5" />
+              Select
+            </Button>
           </div>
         </div>
+
+        {isSelectionMode && (
+          <div
+            role="region"
+            aria-label="Bulk actions"
+            className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-foreground" data-testid="bulk-selected-count">
+                {selectedCount} selected
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleSelectAllVisible}
+                disabled={filteredNewsletters.length === 0 || allVisibleSelected || isBulkActionRunning}
+                className="h-7 text-xs"
+              >
+                Select all visible
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleClearSelection}
+                disabled={selectedCount === 0 || isBulkActionRunning}
+                className="h-7 text-xs"
+              >
+                Clear selection
+              </Button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void handleBulkToggleActive(false)}
+                disabled={selectedCount === 0 || isBulkActionRunning || !onBulkToggleActive}
+                className="h-7 text-xs"
+              >
+                <Pause className="w-3.5 h-3.5 mr-1" />
+                Pause
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void handleBulkToggleActive(true)}
+                disabled={selectedCount === 0 || isBulkActionRunning || !onBulkToggleActive}
+                className="h-7 text-xs"
+              >
+                <Play className="w-3.5 h-3.5 mr-1" />
+                Resume
+              </Button>
+
+              {isConfirmingBulkDelete && selectedCount > 0 ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-destructive font-medium" role="status">
+                    Delete {selectedCount} newsletter{selectedCount !== 1 ? "s" : ""}?
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setIsConfirmingBulkDelete(false)}
+                    disabled={isBulkActionRunning}
+                    autoFocus
+                    className="h-7 text-xs"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    onClick={() => void handleBulkDelete()}
+                    disabled={isBulkActionRunning}
+                    className="h-7 text-xs"
+                  >
+                    {isBulkActionRunning ? "Deleting..." : "Confirm Delete"}
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => setIsConfirmingBulkDelete(true)}
+                  disabled={selectedCount === 0 || isBulkActionRunning || !onBulkDelete}
+                  className="h-7 text-xs"
+                >
+                  <Trash2 className="w-3.5 h-3.5 mr-1" />
+                  Delete
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
 
         {allTags.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/60">
@@ -294,6 +480,9 @@ export function NewsletterList({
               onReprocess={onReprocess}
               isReprocessing={reprocessingNewsletterId === newsletter.id}
               isAuthEnabled={isAuthEnabled}
+              isSelectionMode={isSelectionMode}
+              isSelected={selectedIdSet.has(newsletter.id)}
+              onToggleSelect={handleToggleSelectNewsletter}
             />
           ))}
         </div>

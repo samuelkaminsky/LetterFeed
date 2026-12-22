@@ -51,7 +51,12 @@ from app.crud.entries import (
     get_entry_by_message_id,
     get_latest_entry_timestamp_cached,
 )
-from app.crud.feed_cache import compute_feed_etag, delete_cached_feed, set_cached_feed
+from app.crud.feed_cache import (
+    compute_feed_etag,
+    delete_cached_feed,
+    get_cached_feed,
+    set_cached_feed,
+)
 from app.crud.newsletters import (
     create_newsletter,
     get_all_newsletters_for_processing,
@@ -704,7 +709,7 @@ def _auto_add_newsletter(
     return new_nl
 
 
-def _process_single_email_with_count(
+def _process_single_email_detailed(
     num: str | bytes,
     mail: imaplib.IMAP4,
     db: Session,
@@ -713,15 +718,16 @@ def _process_single_email_with_count(
     detected_archive: str | None = None,
     header_msg: Message | None = None,
     supports_move: bool = False,
-) -> tuple[bool, int]:
-    r"""Process a single email, returning (flagged \Deleted, created entry count)."""
+) -> tuple[bool, int, set[str]]:
+    r"""Process a single email, returning (flagged \Deleted, created count, created newsletter IDs)."""
     email_id = _format_email_id(num)
     created_count = 0
+    created_newsletter_ids: set[str] = set()
     try:
         if header_msg is None:
             header_msg = _fetch_email_headers(mail, email_id)
         if header_msg is None:
-            return False, 0
+            return False, 0, created_newsletter_ids
 
         # Email addresses are matched case-insensitively: senders frequently
         # vary the case of the domain (and occasionally the local part).
@@ -737,7 +743,7 @@ def _process_single_email_with_count(
             logger.warning(
                 f"Email uid={email_id} with Message-ID {message_id} has no sender address, skipping."
             )
-            return False, 0
+            return False, 0, created_newsletter_ids
 
         if not raw_message_id:
             logger.info(
@@ -753,7 +759,7 @@ def _process_single_email_with_count(
                 sender_map[sender] = [new_nl]
 
         if not newsletters:
-            return False, 0
+            return False, 0, created_newsletter_ids
 
         decoded_subject = _decode_header_value(header_msg.get("Subject"))
         decoded_list_id = _decode_header_value(header_msg.get("List-Id"))
@@ -767,7 +773,7 @@ def _process_single_email_with_count(
             logger.debug(
                 f"Email from {sender} with subject '{raw_subject}' did not match newsletter header filters."
             )
-            return False, 0
+            return False, 0, created_newsletter_ids
 
         logger.debug(f"Processing email from {sender} with subject '{raw_subject}'")
 
@@ -796,7 +802,7 @@ def _process_single_email_with_count(
         if pending_newsletters:
             msg = _fetch_full_email(mail, email_id)
             if msg is None:
-                return False, 0
+                return False, 0, created_newsletter_ids
 
             subject = _decode_header_value(msg.get("Subject") or raw_subject)
             body = _get_email_body(msg)
@@ -824,6 +830,7 @@ def _process_single_email_with_count(
                         f"Created new entry for newsletter '{newsletter.name}' from sender {sender}"
                     )
                     created_count += 1
+                    created_newsletter_ids.add(newsletter.id)
                 else:
                     logger.error(
                         f"Failed to create entry for newsletter '{newsletter.name}' from sender {sender}."
@@ -835,13 +842,13 @@ def _process_single_email_with_count(
                 f"Email uid={email_id} failed to persist for {failed_newsletters} matching newsletter(s). "
                 "Leaving it unread and in place for retry."
             )
-            return False, created_count
+            return False, created_count, created_newsletter_ids
 
         if created_count == 0 and already_processed_count == 0:
             logger.error(
                 f"Email uid={email_id} could not be successfully processed for any matching newsletters. Leaving it in place."
             )
-            return False, created_count
+            return False, created_count, created_newsletter_ids
 
         should_mark_read = any(
             (nl.mark_as_read if nl.mark_as_read is not None else settings.mark_as_read)
@@ -856,7 +863,7 @@ def _process_single_email_with_count(
             logger.debug(
                 f"Keeping email with uid={email_id} in folder per newsletter setting."
             )
-            return False, created_count
+            return False, created_count, created_newsletter_ids
 
         # Resolve the final archive folder destination
         final_move_folder = move_folder or settings.move_to_folder or detected_archive
@@ -867,7 +874,7 @@ def _process_single_email_with_count(
                 imaplib.Commands.setdefault("MOVE", ("SELECTED",))
                 move_status, move_response = mail.uid("MOVE", email_id, quoted_dest)
                 if move_status == "OK":
-                    return False, created_count
+                    return False, created_count, created_newsletter_ids
                 logger.error(
                     f"Failed to move email uid={email_id} to folder '{final_move_folder}' "
                     f"(status={move_status}, response={move_response}). "
@@ -877,7 +884,7 @@ def _process_single_email_with_count(
                 copy_status, copy_response = mail.uid("COPY", email_id, quoted_dest)
                 if copy_status == "OK":
                     mail.uid("STORE", email_id, "+FLAGS", "\\Deleted")
-                    return True, created_count
+                    return True, created_count, created_newsletter_ids
                 logger.error(
                     f"Failed to copy email uid={email_id} to folder '{final_move_folder}' "
                     f"(status={copy_status}, response={copy_response}). "
@@ -893,7 +900,31 @@ def _process_single_email_with_count(
         logger.error(
             f"Failed to process single email uid={email_id}: {e}", exc_info=True
         )
-    return False, created_count
+    return False, created_count, created_newsletter_ids
+
+
+def _process_single_email_with_count(
+    num: str | bytes,
+    mail: imaplib.IMAP4,
+    db: Session,
+    sender_map: dict[str, list[Newsletter]],
+    settings: Settings,
+    detected_archive: str | None = None,
+    header_msg: Message | None = None,
+    supports_move: bool = False,
+) -> tuple[bool, int]:
+    r"""Process a single email, returning (flagged \Deleted, created entry count)."""
+    deleted, created_count, _ = _process_single_email_detailed(
+        num,
+        mail,
+        db,
+        sender_map,
+        settings,
+        detected_archive=detected_archive,
+        header_msg=header_msg,
+        supports_move=supports_move,
+    )
+    return deleted, created_count
 
 
 def _process_single_email(
@@ -920,8 +951,13 @@ def _process_single_email(
     return deleted
 
 
-def _prewarm_feed_caches(db: Session) -> None:
-    """Regenerate and cache every feed so the next reader poll is a cache hit.
+def _prewarm_feed_caches(
+    db: Session,
+    *,
+    changed_newsletter_ids: set[str] | None = None,
+    purged_any: bool = False,
+) -> None:
+    """Regenerate and cache affected feeds so the next reader poll is a cache hit.
 
     Without a request there is no trusted Host header, so feed links fall back
     to APP_BASE_URL. If that is still the internal docker default the links
@@ -931,21 +967,36 @@ def _prewarm_feed_caches(db: Session) -> None:
         logger.debug("APP_BASE_URL not configured; skipping feed cache pre-warm")
         return
 
+    if (
+        changed_newsletter_ids is not None
+        and not changed_newsletter_ids
+        and not purged_any
+    ):
+        logger.debug("No feed changes detected; skipping feed cache pre-warm")
+        return
+
     try:
         master_ts = get_latest_entry_timestamp_cached(db)
-        master_content = generate_master_feed(db)
-        if master_content:
-            set_cached_feed(
-                db, "master", compute_feed_etag("master", master_ts), master_content
-            )
+        master_etag = compute_feed_etag("master", master_ts)
+        if get_cached_feed(db, "master", master_etag) is None:
+            master_content = generate_master_feed(db)
+            if master_content:
+                set_cached_feed(db, "master", master_etag, master_content)
 
-        for nl in get_all_newsletters_for_processing(db):
-            nl_ts = get_latest_entry_timestamp_cached(db, newsletter_id=nl.id)
-            nl_content = generate_feed(
-                db, nl.id, limit=env_settings.newsletter_feed_limit
-            )
-            if nl_content:
-                set_cached_feed(db, nl.id, compute_feed_etag(nl.id, nl_ts), nl_content)
+        if purged_any or changed_newsletter_ids is None:
+            target_ids = [nl.id for nl in get_all_newsletters_for_processing(db)]
+        else:
+            target_ids = list(changed_newsletter_ids)
+
+        for nl_id in target_ids:
+            nl_ts = get_latest_entry_timestamp_cached(db, newsletter_id=nl_id)
+            nl_etag = compute_feed_etag(nl_id, nl_ts)
+            if get_cached_feed(db, nl_id, nl_etag) is None:
+                nl_content = generate_feed(
+                    db, nl_id, limit=env_settings.newsletter_feed_limit
+                )
+                if nl_content:
+                    set_cached_feed(db, nl_id, nl_etag, nl_content)
     except Exception as e:
         logger.warning(f"Failed to pre-warm feed cache after email processing: {e}")
 
@@ -988,99 +1039,175 @@ def _process_emails_locked(db: Session) -> None:
             folder_groups[settings.search_folder] = []
 
         folder_errors: list[str] = []
-        for search_folder, newsletters_in_folder in folder_groups.items():
-            logger.info(
-                f"Processing folder '{search_folder}' for {len(newsletters_in_folder)} newsletters."
-            )
-            # Map sender email to list of newsletters (one-to-many)
-            sender_map: dict[str, list[Newsletter]] = {}
-            for nl in newsletters_in_folder:
-                for sender in nl.senders:
-                    sender_map.setdefault(sender.email.lower(), []).append(nl)
+        changed_newsletter_ids: set[str] = set()
+        mail: imaplib.IMAP4 | None = None
+        supports_move = False
+        archive_detected = False
+        detected_archive: str | None = None
 
-            mail, conn_err = _connect_to_imap_detailed(settings, search_folder)
-            if not mail:
-                error_detail = conn_err or "Unknown connection error."
-                logger.warning(
-                    f"Skipping folder '{search_folder}' due to connection issue: {error_detail}"
-                )
-                folder_errors.append(f"Folder '{search_folder}': {error_detail}")
-                continue
-
-            try:
-                supports_move = advertises_move(mail)
-                # Check if any newsletter, global setting, or auto-added sender path lacks a move folder.
-                # If so, try to auto-detect a server Archive folder.
-                detected_archive = None
-                has_missing_move_folder = any(
-                    not nl.keep_in_folder
-                    and not (nl.move_to_folder or settings.move_to_folder)
-                    for nl in newsletters_in_folder
-                ) or (
-                    not settings.move_to_folder
-                    and settings.auto_add_new_senders
-                    and (
-                        not newsletters_in_folder
-                        or search_folder == settings.search_folder
-                    )
-                )
-                if has_missing_move_folder:
-                    detected_archive = _find_archive_folder(mail)
-                    if detected_archive:
-                        logger.info(
-                            f"Auto-detected Archive folder for fallback: {detected_archive}"
-                        )
-
-                email_ids = _fetch_unread_email_ids(mail)
+        try:
+            for search_folder, newsletters_in_folder in folder_groups.items():
                 logger.info(
-                    f"Found {len(email_ids)} unseen emails in folder '{search_folder}'."
+                    f"Processing folder '{search_folder}' for {len(newsletters_in_folder)} newsletters."
                 )
-                any_deleted = False
-                for batch_start in range(0, len(email_ids), _HEADER_FETCH_BATCH_SIZE):
-                    batch_ids = email_ids[
-                        batch_start : batch_start + _HEADER_FETCH_BATCH_SIZE
-                    ]
-                    headers_by_id = (
-                        _fetch_email_headers_batch(mail, batch_ids)
-                        if len(batch_ids) > 1
-                        else {}
-                    )
-                    for num in batch_ids:
-                        header_msg = headers_by_id.get(_normalize_email_id(num))
-                        deleted, created = _process_single_email_with_count(
-                            num,
-                            mail,
-                            db,
-                            sender_map,
-                            settings,
-                            detected_archive,
-                            header_msg=header_msg,
-                            supports_move=supports_move,
+                # Map sender email to list of newsletters (one-to-many)
+                sender_map: dict[str, list[Newsletter]] = {}
+                for nl in newsletters_in_folder:
+                    for sender in nl.senders:
+                        sender_map.setdefault(sender.email.lower(), []).append(nl)
+
+                if mail is None:
+                    mail, conn_err = _connect_to_imap_detailed(settings, search_folder)
+                    if not mail:
+                        error_detail = conn_err or "Unknown connection error."
+                        logger.warning(
+                            f"Skipping folder '{search_folder}' due to connection issue: {error_detail}"
                         )
-                        ingested_count += created
-                        if deleted:
-                            any_deleted = True
+                        folder_errors.append(
+                            f"Folder '{search_folder}': {error_detail}"
+                        )
+                        continue
+                    supports_move = advertises_move(mail)
+                else:
+                    try:
+                        select_status, select_messages = mail.select(
+                            quote_mailbox(search_folder), readonly=False
+                        )
+                    except (imaplib.IMAP4.abort, OSError) as exc:
+                        logger.warning(
+                            f"IMAP connection dropped while selecting '{search_folder}': {exc}. Reconnecting."
+                        )
+                        _close_imap_connection(mail)
+                        mail = None
+                        mail, conn_err = _connect_to_imap_detailed(
+                            settings, search_folder
+                        )
+                        if not mail:
+                            error_detail = conn_err or "Unknown connection error."
+                            logger.warning(
+                                f"Skipping folder '{search_folder}' due to connection issue: {error_detail}"
+                            )
+                            folder_errors.append(
+                                f"Folder '{search_folder}': {error_detail}"
+                            )
+                            continue
+                        supports_move = advertises_move(mail)
+                    except Exception as exc:
+                        logger.error(
+                            f"Error selecting folder '{search_folder}': {exc}",
+                            exc_info=True,
+                        )
+                        folder_errors.append(f"Folder '{search_folder}': {exc}")
+                        continue
+                    else:
+                        if select_status != "OK":
+                            error_msg = (
+                                f"Failed to select mailbox '{search_folder}' "
+                                f"(status={select_status}, messages={select_messages})"
+                            )
+                            logger.error(error_msg)
+                            folder_errors.append(
+                                f"Folder '{search_folder}': {error_msg}"
+                            )
+                            continue
+                        logger.info(
+                            f"Selected mailbox: {search_folder} (readonly=False)"
+                        )
 
-                if any_deleted:
-                    logger.info(f"Expunging deleted emails from '{search_folder}'")
-                    mail.expunge()
+                try:
+                    # Check if any newsletter, global setting, or auto-added sender path lacks a move folder.
+                    # If so, auto-detect a server Archive folder once per sync.
+                    has_missing_move_folder = any(
+                        not nl.keep_in_folder
+                        and not (nl.move_to_folder or settings.move_to_folder)
+                        for nl in newsletters_in_folder
+                    ) or (
+                        not settings.move_to_folder
+                        and settings.auto_add_new_senders
+                        and (
+                            not newsletters_in_folder
+                            or search_folder == settings.search_folder
+                        )
+                    )
+                    if has_missing_move_folder and not archive_detected:
+                        detected_archive = _find_archive_folder(mail)
+                        archive_detected = True
+                        if detected_archive:
+                            logger.info(
+                                f"Auto-detected Archive folder for fallback: {detected_archive}"
+                            )
+                    folder_archive = (
+                        detected_archive if has_missing_move_folder else None
+                    )
 
-            except Exception as e:
-                logger.error(
-                    f"Error processing emails in folder '{search_folder}': {e}",
-                    exc_info=True,
-                )
-                folder_errors.append(f"Folder '{search_folder}': {e}")
-            finally:
-                _close_imap_connection(mail)
+                    email_ids = _fetch_unread_email_ids(mail)
+                    logger.info(
+                        f"Found {len(email_ids)} unseen emails in folder '{search_folder}'."
+                    )
+                    any_deleted = False
+                    for batch_start in range(
+                        0, len(email_ids), _HEADER_FETCH_BATCH_SIZE
+                    ):
+                        batch_ids = email_ids[
+                            batch_start : batch_start + _HEADER_FETCH_BATCH_SIZE
+                        ]
+                        headers_by_id = (
+                            _fetch_email_headers_batch(mail, batch_ids)
+                            if len(batch_ids) > 1
+                            else {}
+                        )
+                        for num in batch_ids:
+                            header_msg = headers_by_id.get(_normalize_email_id(num))
+                            deleted, created, created_ids = (
+                                _process_single_email_detailed(
+                                    num,
+                                    mail,
+                                    db,
+                                    sender_map,
+                                    settings,
+                                    folder_archive,
+                                    header_msg=header_msg,
+                                    supports_move=supports_move,
+                                )
+                            )
+                            ingested_count += created
+                            changed_newsletter_ids.update(created_ids)
+                            if deleted:
+                                any_deleted = True
+
+                    if any_deleted:
+                        logger.info(f"Expunging deleted emails from '{search_folder}'")
+                        mail.expunge()
+
+                except (imaplib.IMAP4.abort, OSError) as e:
+                    logger.error(
+                        f"Error processing emails in folder '{search_folder}': {e}",
+                        exc_info=True,
+                    )
+                    folder_errors.append(f"Folder '{search_folder}': {e}")
+                    _close_imap_connection(mail)
+                    mail = None
+                except Exception as e:
+                    logger.error(
+                        f"Error processing emails in folder '{search_folder}': {e}",
+                        exc_info=True,
+                    )
+                    folder_errors.append(f"Folder '{search_folder}': {e}")
+        finally:
+            _close_imap_connection(mail)
 
         # Clean up old entries based on retention settings (storage purge)
+        purged_any = False
         if env_settings.feed_retention_days is not None:
             from app.crud.entries import purge_old_entries
 
-            purge_old_entries(db)
+            purged_any = purge_old_entries(db) > 0
 
-        _prewarm_feed_caches(db)
+        _prewarm_feed_caches(
+            db,
+            changed_newsletter_ids=changed_newsletter_ids,
+            purged_any=purged_any,
+        )
 
         if folder_errors:
             error_msg = "; ".join(folder_errors)
@@ -1187,6 +1314,25 @@ def backfill_newsletter_emails(
     limit: int = 10,
 ) -> BackfillResponse:
     """Fetch and ingest recent emails matching a newsletter in read-only mode."""
+    if not _processing_lock.acquire(blocking=False):
+        logger.warning("Email processing is already in progress. Skipping backfill.")
+        raise ProcessingInProgressError("Email processing is already in progress.")
+
+    try:
+        return _backfill_newsletter_emails_locked(
+            db, newsletter_id, days=days, limit=limit
+        )
+    finally:
+        _processing_lock.release()
+
+
+def _backfill_newsletter_emails_locked(
+    db: Session,
+    newsletter_id: str,
+    days: int = 7,
+    limit: int = 10,
+) -> BackfillResponse:
+    """Run newsletter backfill assuming the caller already holds _processing_lock."""
     newsletter = get_newsletter_by_identifier(db, identifier=newsletter_id)
     if newsletter is None:
         raise LookupError("Newsletter not found")
@@ -1531,6 +1677,25 @@ def reprocess_newsletter_emails(
     limit: int = 25,
 ) -> ReprocessResponse:
     """Re-fetch recent emails from search and archive folders to update or ingest entries."""
+    if not _processing_lock.acquire(blocking=False):
+        logger.warning("Email processing is already in progress. Skipping reprocess.")
+        raise ProcessingInProgressError("Email processing is already in progress.")
+
+    try:
+        return _reprocess_newsletter_emails_locked(
+            db, newsletter_id, days=days, limit=limit
+        )
+    finally:
+        _processing_lock.release()
+
+
+def _reprocess_newsletter_emails_locked(
+    db: Session,
+    newsletter_id: str,
+    days: int = 30,
+    limit: int = 25,
+) -> ReprocessResponse:
+    """Run newsletter reprocess assuming the caller already holds _processing_lock."""
     newsletter = get_newsletter_by_identifier(db, identifier=newsletter_id)
     if newsletter is None:
         raise LookupError("Newsletter not found")

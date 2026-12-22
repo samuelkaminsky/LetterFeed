@@ -4,6 +4,7 @@ import { useState } from "react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Rss,
   Mail,
@@ -36,6 +37,9 @@ interface NewsletterCardProps {
   onReprocess?: (newsletter: Newsletter) => void
   isReprocessing?: boolean
   isAuthEnabled?: boolean
+  isSelectionMode?: boolean
+  isSelected?: boolean
+  onToggleSelect?: (newsletter: Newsletter) => void
 }
 
 export function NewsletterCard({
@@ -46,6 +50,9 @@ export function NewsletterCard({
   onReprocess,
   isReprocessing = false,
   isAuthEnabled = true,
+  isSelectionMode = false,
+  isSelected = false,
+  onToggleSelect,
 }: NewsletterCardProps) {
   const [format, setFormat] = useState<FeedFormat>("atom")
   const feedUrl = getFeedUrl(newsletter, isAuthEnabled, format)
@@ -72,46 +79,60 @@ export function NewsletterCard({
   }
 
   return (
-    <Card className="hover:shadow-md transition-shadow flex flex-col">
+    <Card
+      className={`hover:shadow-md transition-shadow flex flex-col ${
+        isSelectionMode && isSelected ? "ring-2 ring-primary border-primary" : ""
+      }`}
+    >
       <CardHeader>
         <div className="flex justify-between items-start gap-2">
-          <div className="min-w-0">
-            <CardTitle className="flex flex-wrap items-center gap-2">
-              {showIconImage && iconUrl ? (
-                // Arbitrary user-supplied favicon URLs cannot use next/image domain allowlists
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={iconUrl}
-                  alt=""
-                  className="w-5 h-5 rounded shrink-0 object-cover"
-                  referrerPolicy="no-referrer"
-                  onError={() => setFailedIconUrl(iconUrl)}
-                />
-              ) : (
-                <Rss className="w-5 h-5 text-orange-500 shrink-0" />
-              )}
-              <span className="break-words">{newsletter.name}</span>
-              {!newsletter.is_active && (
-                <Badge variant="outline" className="text-muted-foreground">
-                  Paused
-                </Badge>
-              )}
-              {isStale && (
-                <Badge
-                  variant="outline"
-                  className="text-amber-700 dark:text-amber-400 border-amber-500/40"
-                  title="No new issues received in over 30 days"
-                >
-                  Stale
-                </Badge>
-              )}
-            </CardTitle>
-            <CardDescription>
-              {newsletter.entries_count} entr{newsletter.entries_count !== 1 ? "ies" : "y"}
-              {newsletter.last_received_at && (
-                <> &middot; Last: {formatDateTime(newsletter.last_received_at)}</>
-              )}
-            </CardDescription>
+          <div className="flex items-start gap-2.5 min-w-0">
+            {isSelectionMode && (
+              <Checkbox
+                checked={isSelected}
+                onCheckedChange={() => onToggleSelect?.(newsletter)}
+                aria-label={`Select ${newsletter.name}`}
+                className="mt-1 shrink-0"
+              />
+            )}
+            <div className="min-w-0">
+              <CardTitle className="flex flex-wrap items-center gap-2">
+                {showIconImage && iconUrl ? (
+                  // Arbitrary user-supplied favicon URLs cannot use next/image domain allowlists
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={iconUrl}
+                    alt=""
+                    className="w-5 h-5 rounded shrink-0 object-cover"
+                    referrerPolicy="no-referrer"
+                    onError={() => setFailedIconUrl(iconUrl)}
+                  />
+                ) : (
+                  <Rss className="w-5 h-5 text-orange-500 shrink-0" />
+                )}
+                <span className="break-words">{newsletter.name}</span>
+                {!newsletter.is_active && (
+                  <Badge variant="outline" className="text-muted-foreground">
+                    Paused
+                  </Badge>
+                )}
+                {isStale && (
+                  <Badge
+                    variant="outline"
+                    className="text-amber-700 dark:text-amber-400 border-amber-500/40"
+                    title="No new issues received in over 30 days"
+                  >
+                    Stale
+                  </Badge>
+                )}
+              </CardTitle>
+              <CardDescription>
+                {newsletter.entries_count} entr{newsletter.entries_count !== 1 ? "ies" : "y"}
+                {newsletter.last_received_at && (
+                  <> &middot; Last: {formatDateTime(newsletter.last_received_at)}</>
+                )}
+              </CardDescription>
+            </div>
           </div>
           <div className="flex items-center gap-1 shrink-0">
             {onToggleActive && (

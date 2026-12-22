@@ -1,5 +1,6 @@
 import json
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Literal
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -265,6 +266,21 @@ def _create_feed_generator(
     return fg
 
 
+def _entry_summary_and_lead_image(entry: Entry) -> tuple[str, str | None]:
+    """Return (plain_summary, lead_image_url), reusing precomputed columns when present."""
+    body = entry.body or ""
+    stored_summary: object = getattr(entry, "summary", None)
+    stored_image: object = getattr(entry, "lead_image_url", None)
+    lead_image = stored_image if isinstance(stored_image, str) else None
+    if isinstance(stored_summary, str):
+        return stored_summary, lead_image
+    if not body:
+        return "", lead_image
+    return html_to_plain_summary(body), (
+        lead_image if lead_image is not None else extract_lead_image_url(body)
+    )
+
+
 def _add_entries_to_feed(
     fg: FeedGenerator, entries: list[Entry], is_master_feed: bool = False
 ) -> None:
@@ -289,10 +305,10 @@ def _add_entries_to_feed(
             fe.link(href=entry_url, rel="alternate")
 
         body = entry.body or ""
-        fe.description(html_to_plain_summary(body) or entry.subject)
+        summary, lead_image_url = _entry_summary_and_lead_image(entry)
+        fe.description(summary or entry.subject)
         fe.content(body, type="html")
 
-        lead_image_url = extract_lead_image_url(body)
         if lead_image_url is not None:
             fe.enclosure(lead_image_url, "0", _infer_image_mime_type(lead_image_url))
 
@@ -317,15 +333,15 @@ def _build_json_feed(
     for entry in entries:
         timestamp = _normalize_received_at(entry.received_at).isoformat()
         body = entry.body or ""
+        summary, lead_image_url = _entry_summary_and_lead_image(entry)
         item: dict[str, object] = {
             "id": f"urn:letterfeed:entry:{entry.id}",
             "title": _entry_title(entry, is_master_feed),
-            "summary": html_to_plain_summary(body) or entry.subject,
+            "summary": summary or entry.subject,
             "content_html": body,
             "date_published": timestamp,
             "date_modified": timestamp,
         }
-        lead_image_url = extract_lead_image_url(body)
         if lead_image_url is not None:
             item["image"] = lead_image_url
         newsletter_name = _entry_newsletter_name(entry)
@@ -460,18 +476,22 @@ def generate_tag_feed(
     request: Request | None = None,
     limit: int | None = None,
     feed_format: FeedFormat = "atom",
+    newsletter_ids: Sequence[str] | None = None,
 ) -> bytes | None:
     """Generate a combined feed for all newsletters matching the given tag."""
     normalized_tag = tag.strip().lower()
     if not normalized_tag:
         return None
-    newsletters = get_newsletters_by_tag(db, normalized_tag)
-    if not newsletters:
+    if newsletter_ids is None:
+        newsletters = get_newsletters_by_tag(db, normalized_tag)
+        resolved_ids: Sequence[str] = [nl.id for nl in newsletters]
+    else:
+        resolved_ids = newsletter_ids
+    if not resolved_ids:
         return None
 
-    newsletter_ids = [nl.id for nl in newsletters]
     effective_limit = settings.master_feed_limit if limit is None else limit
-    entries = get_entries_by_newsletters(db, newsletter_ids, limit=effective_limit)
+    entries = get_entries_by_newsletters(db, resolved_ids, limit=effective_limit)
 
     url = _get_base_url(request, base_url)
     encoded_tag = quote(normalized_tag, safe="")

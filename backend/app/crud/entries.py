@@ -1,5 +1,6 @@
 import secrets
 import threading
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from nanoid import generate
@@ -72,7 +73,7 @@ def get_entries_by_newsletter(
 
 def get_entries_by_newsletters(
     db: Session,
-    newsletter_ids: list[str],
+    newsletter_ids: Sequence[str],
     skip: int = 0,
     limit: int | None = None,
 ) -> list[Entry]:
@@ -116,7 +117,7 @@ def get_entry_by_message_id(
     )
 
 
-# In-memory cache for the latest entry timestamps: feed_id or "master" -> datetime | None
+# In-memory cache for the latest entry timestamps: feed_id, "master", or "tag:<tag>" -> datetime | None
 _latest_timestamp_cache: dict[str, datetime | None] = {}
 _latest_timestamp_cache_lock = threading.Lock()
 
@@ -133,7 +134,7 @@ def get_latest_entry_timestamp(
 
 
 def get_latest_entry_timestamp_for_newsletters(
-    db: Session, newsletter_ids: list[str]
+    db: Session, newsletter_ids: Sequence[str]
 ) -> datetime | None:
     """Retrieve the timestamp of the latest entry across a set of newsletters."""
     if not newsletter_ids:
@@ -162,6 +163,24 @@ def get_latest_entry_timestamp_cached(
     return val
 
 
+def get_latest_entry_timestamp_for_tag_cached(
+    db: Session, tag: str, newsletter_ids: Sequence[str]
+) -> datetime | None:
+    """Retrieve the latest entry timestamp for a tag feed, cached in memory."""
+    normalized_tag = tag.strip().lower()
+    if not normalized_tag or not newsletter_ids:
+        return None
+    cache_key = f"tag:{normalized_tag}"
+    with _latest_timestamp_cache_lock:
+        if cache_key in _latest_timestamp_cache:
+            return _latest_timestamp_cache[cache_key]
+
+    val = get_latest_entry_timestamp_for_newsletters(db, newsletter_ids)
+    with _latest_timestamp_cache_lock:
+        _latest_timestamp_cache[cache_key] = val
+    return val
+
+
 def clear_latest_timestamp_cache() -> None:
     """Clear the in-memory cache of the latest entry timestamps."""
     with _latest_timestamp_cache_lock:
@@ -179,6 +198,13 @@ _metadata_version_lock = threading.Lock()
 _metadata_persist_lock = threading.Lock()
 
 
+def _to_aware_utc(dt: datetime | None) -> datetime | None:
+    """Normalize a naive or timezone-aware datetime to timezone-aware UTC."""
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
 def get_metadata_version() -> str:
     """Return the current newsletter-metadata version token."""
     with _metadata_version_lock:
@@ -192,15 +218,18 @@ def get_metadata_updated_at() -> datetime | None:
 
 
 def init_metadata_version_from_db(db: Session) -> str:
-    """Load the persisted metadata version from settings, generating one if absent."""
-    global _metadata_version
+    """Load persisted metadata version and update timestamp from settings, generating a version if absent."""
+    global _metadata_version, _metadata_updated_at
     with _metadata_persist_lock:
         db_settings = db.query(SettingsModel).first()
+        updated_at: datetime | None = None
         if db_settings and db_settings.metadata_version:
             version = db_settings.metadata_version
+            updated_at = _to_aware_utc(db_settings.metadata_updated_at)
         else:
             version = secrets.token_hex(8)
             if db_settings is not None:
+                updated_at = _to_aware_utc(db_settings.metadata_updated_at)
                 try:
                     db_settings.metadata_version = version
                     db.commit()
@@ -209,11 +238,12 @@ def init_metadata_version_from_db(db: Session) -> str:
                     logger.warning(f"Failed to persist initial metadata_version: {e}")
         with _metadata_version_lock:
             _metadata_version = version
+            _metadata_updated_at = updated_at
         return version
 
 
 def bump_metadata_version(db: Session | None = None) -> str:
-    """Invalidate feed ETags after a newsletter or settings metadata change."""
+    """Invalidate feed ETags and persist metadata update timestamp after a metadata change."""
     global _metadata_version, _metadata_updated_at
     with _metadata_persist_lock:
         new_version = secrets.token_hex(8)
@@ -226,6 +256,7 @@ def bump_metadata_version(db: Session | None = None) -> str:
                 db_settings = db.query(SettingsModel).first()
                 if db_settings is not None:
                     db_settings.metadata_version = new_version
+                    db_settings.metadata_updated_at = _normalize_received_at(now)
                     db.commit()
             except Exception as e:
                 db.rollback()
@@ -300,7 +331,17 @@ def delete_entry(db: Session, newsletter_id: str, entry_id: str) -> bool:
 
 
 def _run_sqlite_post_purge_maintenance(db: Session) -> None:
-    """Optimize, truncate WAL, and conditionally vacuum SQLite after purging entries."""
+    """Prune orphaned feed caches, then optimize, checkpoint WAL, and conditionally vacuum SQLite."""
+    from app.crud.feed_cache import prune_orphaned_feed_caches
+
+    try:
+        pruned = prune_orphaned_feed_caches(db)
+        if pruned > 0:
+            logger.info(f"Pruned {pruned} orphaned feed_cache rows.")
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Failed to prune orphaned feed caches: {e}")
+
     bind = db.get_bind()
     if bind.dialect.name != "sqlite":
         return

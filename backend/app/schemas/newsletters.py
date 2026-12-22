@@ -253,6 +253,9 @@ class PreviewExtractRequest(BaseModel):
     """Request body for previewing HTML sanitization and readability extraction."""
 
     html: str = Field(..., max_length=500_000)
+    strip_after_text: str | None = Field(
+        default=None, max_length=_MAX_STRIP_AFTER_TEXT_LENGTH
+    )
 
 
 class PreviewExtractResponse(BaseModel):

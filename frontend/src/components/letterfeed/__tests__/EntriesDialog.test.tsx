@@ -52,13 +52,18 @@ const mockEntries: api.Entry[] = [
   },
 ]
 
+const BLOCKED_CSP =
+  "default-src 'none'; img-src data:; style-src 'unsafe-inline';"
+const ALLOWED_CSP =
+  "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline';"
+
 describe("EntriesDialog", () => {
   beforeEach(() => {
     jest.clearAllMocks()
     mockedApi.getNewsletterEntries.mockResolvedValue(mockEntries)
   })
 
-  it("loads entries and renders selected entry inside a strictly sandboxed iframe", async () => {
+  it("loads entries and renders selected entry inside a strictly sandboxed iframe with remote images blocked by default", async () => {
     render(
       <EntriesDialog
         newsletter={mockNewsletter}
@@ -74,14 +79,101 @@ describe("EntriesDialog", () => {
 
     const iframe = screen.getByTitle("Preview of Issue #42: AI Compilers")
     expect(iframe).toHaveAttribute("sandbox", "")
-    expect(iframe).toHaveAttribute("srcdoc", mockEntries[0].body)
+    const srcdoc = iframe.getAttribute("srcdoc") ?? ""
+    expect(srcdoc).toContain(`http-equiv="Content-Security-Policy" content="${BLOCKED_CSP}"`)
+    expect(srcdoc).toContain(mockEntries[0].body)
     expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Original HTML")
+    expect(
+      screen.queryByRole("button", { name: /Load Remote Images/i })
+    ).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole("button", { name: /Issue #41: Rust 2027/i }))
-    expect(screen.getByTitle("Preview of Issue #41: Rust 2027")).toHaveAttribute(
-      "srcdoc",
-      "<p>Second issue body</p>"
+    const secondSrcdoc =
+      screen.getByTitle("Preview of Issue #41: Rust 2027").getAttribute("srcdoc") ?? ""
+    expect(secondSrcdoc).toContain(BLOCKED_CSP)
+    expect(secondSrcdoc).toContain("<p>Second issue body</p>")
+  })
+
+  it("blocks remote images by default, toggles CSP via Load/Hide Remote Images, and resets on entry or newsletter switch", async () => {
+    const entriesWithImages: api.Entry[] = [
+      {
+        ...mockEntries[0],
+        body: '<p>Hello <img src="https://tracker.example.com/pixel.gif" /><img src="data:image/png;base64,AAA" /></p>',
+      },
+      {
+        ...mockEntries[1],
+        body: '<p>Second <img src="http://cdn.example.com/banner.jpg" /></p>',
+      },
+    ]
+    const inlineOnlyEntries: api.Entry[] = [
+      {
+        id: "e-inline",
+        newsletter_id: "nl-2",
+        subject: "Inline Only",
+        body: '<p><img src="data:image/png;base64,BBB" /></p>',
+        message_id: "<msg-inline@example.com>",
+        received_at: "2026-12-19T12:00:00Z",
+      },
+    ]
+    mockedApi.getNewsletterEntries
+      .mockResolvedValueOnce(entriesWithImages)
+      .mockResolvedValueOnce(inlineOnlyEntries)
+
+    const { rerender } = render(
+      <EntriesDialog
+        newsletter={mockNewsletter}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
     )
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Load Remote Images/i })).toBeInTheDocument()
+    })
+
+    const iframe = screen.getByTitle("Preview of Issue #42: AI Compilers")
+    expect(iframe.getAttribute("srcdoc")).toContain(BLOCKED_CSP)
+
+    // Enable remote images
+    const loadBtn = screen.getByRole("button", { name: /Load Remote Images/i })
+    expect(loadBtn).toHaveAttribute("aria-pressed", "false")
+    fireEvent.click(loadBtn)
+
+    const hideBtn = screen.getByRole("button", { name: /Hide Remote Images/i })
+    expect(hideBtn).toHaveAttribute("aria-pressed", "true")
+    expect(iframe.getAttribute("srcdoc")).toContain(ALLOWED_CSP)
+
+    // Switching entries resets loadRemoteImages back to false
+    fireEvent.click(screen.getByRole("button", { name: /Issue #41: Rust 2027/i }))
+    expect(screen.getByRole("button", { name: /Load Remote Images/i })).toHaveAttribute(
+      "aria-pressed",
+      "false"
+    )
+    expect(
+      screen.getByTitle("Preview of Issue #41: Rust 2027").getAttribute("srcdoc")
+    ).toContain(BLOCKED_CSP)
+
+    // Enable again, then switch newsletter -> resets to false and hides toggle when only data: images exist
+    fireEvent.click(screen.getByRole("button", { name: /Load Remote Images/i }))
+    expect(screen.getByRole("button", { name: /Hide Remote Images/i })).toBeInTheDocument()
+
+    rerender(
+      <EntriesDialog
+        newsletter={{ ...mockNewsletter, id: "nl-2", name: "Inline Newsletter" }}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTitle("Preview of Inline Only")).toBeInTheDocument()
+    })
+    expect(screen.getByTitle("Preview of Inline Only").getAttribute("srcdoc")).toContain(
+      BLOCKED_CSP
+    )
+    expect(
+      screen.queryByRole("button", { name: /Load Remote Images|Hide Remote Images/i })
+    ).not.toBeInTheDocument()
   })
 
   it("calls previewExtractHtml and toggles between extracted and raw sanitized previews", async () => {
@@ -111,15 +203,88 @@ describe("EntriesDialog", () => {
 
     const iframe = screen.getByTitle("Preview of Issue #42: AI Compilers")
     expect(iframe).toHaveAttribute("sandbox", "")
-    expect(iframe).toHaveAttribute("srcdoc", "<article>Clean extracted body</article>")
+    expect(iframe.getAttribute("srcdoc")).toContain("<article>Clean extracted body</article>")
 
     fireEvent.click(screen.getByRole("button", { name: "Raw Sanitized" }))
     expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Raw (Sanitized)")
-    expect(iframe).toHaveAttribute("srcdoc", "<div>Raw sanitized body</div>")
+    expect(iframe.getAttribute("srcdoc")).toContain("<div>Raw sanitized body</div>")
 
     fireEvent.click(screen.getByRole("button", { name: "Extracted" }))
     expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Extracted (Readability)")
-    expect(iframe).toHaveAttribute("srcdoc", "<article>Clean extracted body</article>")
+    expect(iframe.getAttribute("srcdoc")).toContain("<article>Clean extracted body</article>")
+  })
+
+  it("initializes footer cutoff from newsletter.strip_after_text and re-runs preview when cutoff changes", async () => {
+    const newsletterWithCutoff: api.Newsletter = {
+      ...mockNewsletter,
+      strip_after_text: "Forwarded this email?",
+    }
+    mockedApi.previewExtractHtml
+      .mockResolvedValueOnce({
+        raw_sanitized: "<div>Raw with initial cutoff</div>",
+        extracted: "<article>Extracted with initial cutoff</article>",
+      })
+      .mockResolvedValueOnce({
+        raw_sanitized: "<div>Raw with custom cutoff</div>",
+        extracted: "<article>Extracted with custom cutoff</article>",
+      })
+      .mockResolvedValueOnce({
+        raw_sanitized: "<div>Raw with no cutoff</div>",
+        extracted: "<article>Extracted with no cutoff</article>",
+      })
+
+    render(
+      <EntriesDialog
+        newsletter={newsletterWithCutoff}
+        isOpen={true}
+        onOpenChange={jest.fn()}
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Test footer cutoff")).toHaveValue("Forwarded this email?")
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Test Readability Extraction/i }))
+    await waitFor(() => {
+      expect(mockedApi.previewExtractHtml).toHaveBeenLastCalledWith(
+        mockEntries[0].body,
+        "Forwarded this email?"
+      )
+      expect(
+        screen.getByTitle("Preview of Issue #42: AI Compilers").getAttribute("srcdoc")
+      ).toContain("<article>Extracted with initial cutoff</article>")
+    })
+
+    // Switch to Raw Sanitized, then change cutoff -> button becomes Apply Preview and re-fetches
+    fireEvent.click(screen.getByRole("button", { name: "Raw Sanitized" }))
+    fireEvent.change(screen.getByLabelText("Test footer cutoff"), {
+      target: { value: "  Unsubscribe here  " },
+    })
+
+    const applyBtn = screen.getByRole("button", { name: /Apply Preview/i })
+    fireEvent.click(applyBtn)
+    await waitFor(() => {
+      expect(mockedApi.previewExtractHtml).toHaveBeenLastCalledWith(
+        mockEntries[0].body,
+        "Unsubscribe here"
+      )
+      expect(
+        screen.getByTitle("Preview of Issue #42: AI Compilers").getAttribute("srcdoc")
+      ).toContain("<div>Raw with custom cutoff</div>")
+    })
+
+    // Clearing cutoff re-runs preview without strip_after_text argument
+    fireEvent.change(screen.getByLabelText("Test footer cutoff"), {
+      target: { value: "" },
+    })
+    fireEvent.click(screen.getByRole("button", { name: /Apply Preview/i }))
+    await waitFor(() => {
+      expect(mockedApi.previewExtractHtml).toHaveBeenLastCalledWith(mockEntries[0].body)
+      expect(
+        screen.getByTitle("Preview of Issue #42: AI Compilers").getAttribute("srcdoc")
+      ).toContain("<div>Raw with no cutoff</div>")
+    })
   })
 
   it("requires inline confirmation before deleting an entry and notifies parent", async () => {
@@ -214,10 +379,9 @@ describe("EntriesDialog", () => {
     )
 
     await waitFor(() => {
-      expect(screen.getByTitle("Preview of Issue #1: Memory Allocators")).toHaveAttribute(
-        "srcdoc",
-        "<p>Second newsletter original body</p>"
-      )
+      expect(
+        screen.getByTitle("Preview of Issue #1: Memory Allocators").getAttribute("srcdoc")
+      ).toContain("<p>Second newsletter original body</p>")
     })
 
     resolveStaleExtract({
@@ -228,10 +392,9 @@ describe("EntriesDialog", () => {
     // Flush microtasks and confirm the stale preview did not overwrite the new newsletter entry
     await waitFor(() => {
       expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Original HTML")
-      expect(screen.getByTitle("Preview of Issue #1: Memory Allocators")).toHaveAttribute(
-        "srcdoc",
-        "<p>Second newsletter original body</p>"
-      )
+      expect(
+        screen.getByTitle("Preview of Issue #1: Memory Allocators").getAttribute("srcdoc")
+      ).toContain("<p>Second newsletter original body</p>")
     })
   })
 
@@ -318,10 +481,9 @@ describe("EntriesDialog", () => {
     const toggleBtn = screen.getByRole("button", { name: /Show Extracted/i })
     expect(toggleBtn).toBeEnabled()
     expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Raw (Sanitized)")
-    expect(screen.getByTitle("Preview of Issue #41: Rust 2027")).toHaveAttribute(
-      "srcdoc",
-      "<div>Entry B raw</div>"
-    )
+    expect(
+      screen.getByTitle("Preview of Issue #41: Rust 2027").getAttribute("srcdoc")
+    ).toContain("<div>Entry B raw</div>")
 
     // Late resolution of Entry A must not flip Entry B out of Raw (Sanitized)
     resolveEntryA({
@@ -331,10 +493,9 @@ describe("EntriesDialog", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("preview-mode-badge")).toHaveTextContent("Raw (Sanitized)")
-      expect(screen.getByTitle("Preview of Issue #41: Rust 2027")).toHaveAttribute(
-        "srcdoc",
-        "<div>Entry B raw</div>"
-      )
+      expect(
+        screen.getByTitle("Preview of Issue #41: Rust 2027").getAttribute("srcdoc")
+      ).toContain("<div>Entry B raw</div>")
       expect(screen.getByRole("button", { name: /Show Extracted/i })).toBeEnabled()
     })
   })
@@ -418,10 +579,9 @@ describe("EntriesDialog", () => {
       )
       expect(onEntryDeleted).toHaveBeenCalledTimes(1)
       expect(mockedApi.getNewsletterEntries).toHaveBeenCalledTimes(2)
-      expect(screen.getByTitle("Preview of Issue #42: AI Compilers")).toHaveAttribute(
-        "srcdoc",
-        "<article>Re-extracted issue 42</article>"
-      )
+      expect(
+        screen.getByTitle("Preview of Issue #42: AI Compilers").getAttribute("srcdoc")
+      ).toContain("<article>Re-extracted issue 42</article>")
     })
   })
 

@@ -68,6 +68,12 @@ _identity_cache: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
 _MISSING_IDENTITY_CACHE_MAX = 1024
 _missing_identity_cache: OrderedDict[str, None] = OrderedDict()
 
+# Bounded LRU cache of normalized tag -> tuple of matching newsletter IDs so the
+# tag-feed conditional (304) hot path and repeated 404s for missing tags stay
+# DB-free between newsletter metadata changes.
+_TAG_NEWSLETTER_IDS_CACHE_MAX = 1024
+_tag_newsletter_ids_cache: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+
 # Sync cache access: sync FastAPI endpoints run in a threadpool, so concurrent
 # requests can touch these caches at once. The compound OrderedDict eviction
 # (move_to_end / popitem) is not safe to interleave, so guard all access.
@@ -114,11 +120,45 @@ def get_newsletter_identity(
         return identity
 
 
+def get_newsletter_ids_by_tag_cached(db: Session, tag: str) -> tuple[str, ...]:
+    """Return newsletter IDs matching a normalized tag, cached in memory."""
+    normalized_tag = tag.strip().lower()
+    if not normalized_tag:
+        return ()
+
+    with _identity_cache_lock:
+        if normalized_tag in _tag_newsletter_ids_cache:
+            _tag_newsletter_ids_cache.move_to_end(normalized_tag)
+            return _tag_newsletter_ids_cache[normalized_tag]
+
+    rows = (
+        db.query(Newsletter.id, Newsletter.tags)
+        .filter(Newsletter.tags.isnot(None))
+        .order_by(Newsletter.id)
+        .all()
+    )
+    matched_ids = tuple(
+        nl_id
+        for nl_id, raw_tags in rows
+        if raw_tags
+        and normalized_tag
+        in {item.strip().lower() for item in raw_tags.split(",") if item.strip()}
+    )
+
+    with _identity_cache_lock:
+        _tag_newsletter_ids_cache[normalized_tag] = matched_ids
+        _tag_newsletter_ids_cache.move_to_end(normalized_tag)
+        while len(_tag_newsletter_ids_cache) > _TAG_NEWSLETTER_IDS_CACHE_MAX:
+            _tag_newsletter_ids_cache.popitem(last=False)
+        return matched_ids
+
+
 def clear_identity_cache() -> None:
-    """Invalidate both the positive and negative identity caches."""
+    """Invalidate positive, negative, and tag-membership identity caches."""
     with _identity_cache_lock:
         _identity_cache.clear()
         _missing_identity_cache.clear()
+        _tag_newsletter_ids_cache.clear()
 
 
 def get_newsletters(
@@ -283,6 +323,7 @@ def update_newsletter(
         raise
 
     logger.info(f"Successfully updated newsletter with id={db_newsletter.id}")
+    clear_latest_timestamp_cache()
     bump_metadata_version(db)
     clear_identity_cache()
     return get_newsletter_by_identifier(db, newsletter_id)

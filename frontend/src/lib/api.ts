@@ -411,20 +411,27 @@ export async function createNewsletter(newsletter: NewsletterCreate): Promise<Ne
     }, "Failed to create newsletter");
 }
 
-export async function updateNewsletter(id: string, newsletter: NewsletterUpdate): Promise<Newsletter> {
+export async function updateNewsletter(
+    id: string,
+    newsletter: NewsletterUpdate,
+    options: { suppressToast?: boolean } = {}
+): Promise<Newsletter> {
     return fetcher<Newsletter>(`${API_BASE_URL}/newsletters/${id}`, {
         method: 'PUT',
         headers: {
             'Content-Type': 'application/json',
         },
         body: JSON.stringify(newsletter),
-    }, "Failed to update newsletter");
+    }, "Failed to update newsletter", options);
 }
 
-export async function deleteNewsletter(id: string): Promise<void> {
+export async function deleteNewsletter(
+    id: string,
+    options: { suppressToast?: boolean } = {}
+): Promise<void> {
     await fetcher<void>(`${API_BASE_URL}/newsletters/${id}`, {
         method: 'DELETE',
-    }, "Failed to delete newsletter");
+    }, "Failed to delete newsletter", options);
 }
 
 export async function rotateNewsletterId(id: string): Promise<Newsletter> {
@@ -498,13 +505,20 @@ export async function deleteNewsletterEntry(
     );
 }
 
-export async function previewExtractHtml(html: string): Promise<PreviewExtractResponse> {
+export async function previewExtractHtml(
+    html: string,
+    stripAfterText?: string | null
+): Promise<PreviewExtractResponse> {
+    const trimmedStripAfter = stripAfterText?.trim();
+    const payload: { html: string; strip_after_text?: string } = trimmedStripAfter
+        ? { html, strip_after_text: trimmedStripAfter }
+        : { html };
     return fetcher<PreviewExtractResponse>(`${API_BASE_URL}/newsletters/preview-extract`, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ html }),
+        body: JSON.stringify(payload),
     }, "Failed to preview content extraction");
 }
 

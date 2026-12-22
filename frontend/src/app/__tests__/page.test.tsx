@@ -4,6 +4,7 @@ import "@testing-library/jest-dom"
 import HomePage from "@/app/page"
 import * as api from "@/lib/api"
 import { useAuth } from "@/hooks/useAuth"
+import { toast } from "sonner"
 
 jest.mock("@/lib/api", () => ({
   ...jest.requireActual("@/lib/api"),
@@ -12,6 +13,7 @@ jest.mock("@/lib/api", () => ({
   getImapFolders: jest.fn(),
   getSyncStatus: jest.fn(),
   updateNewsletter: jest.fn(),
+  deleteNewsletter: jest.fn(),
   processEmails: jest.fn(),
   discoverInboxSenders: jest.fn(),
   backfillNewsletter: jest.fn(),
@@ -33,6 +35,7 @@ jest.mock("sonner", () => ({
 
 const mockedApi = api as jest.Mocked<typeof api>
 const mockedUseAuth = useAuth as jest.Mock
+const mockedToast = toast as jest.Mocked<typeof toast>
 
 const mockSettings: api.Settings = {
   id: 1,
@@ -259,5 +262,84 @@ describe("Dashboard Page", () => {
       expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(3)
     })
     expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
+  })
+
+  it("bulk pauses newsletters with summary toast and refreshes dashboard data once", async () => {
+    const twoNewsletters: api.Newsletter[] = [
+      mockNewsletters[0],
+      {
+        id: "nl-2",
+        name: "Daily Briefing",
+        slug: "daily-briefing",
+        is_active: true,
+        extract_content: true,
+        senders: [{ id: "s-2", email: "brief@example.com" }],
+        entries_count: 5,
+      },
+    ]
+    mockedApi.getNewsletters.mockResolvedValue(twoNewsletters)
+    mockedApi.updateNewsletter.mockResolvedValue({ ...twoNewsletters[0], is_active: false })
+
+    render(<HomePage />)
+    await waitFor(() => {
+      expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
+      expect(screen.getByText("Daily Briefing")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /^Select$/i }))
+    fireEvent.click(screen.getByRole("button", { name: /Select all visible/i }))
+    fireEvent.click(screen.getByRole("button", { name: /^Pause$/i }))
+
+    await waitFor(() => {
+      expect(mockedApi.updateNewsletter).toHaveBeenCalledTimes(2)
+      expect(mockedApi.updateNewsletter).toHaveBeenCalledWith(
+        "nl-1",
+        expect.objectContaining({ is_active: false }),
+        { suppressToast: true }
+      )
+      expect(mockedToast.success).toHaveBeenCalledWith("Paused 2 newsletters.")
+      expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  it("bulk deletes with inline confirmation, reports partial failures, and refreshes once", async () => {
+    const twoNewsletters: api.Newsletter[] = [
+      mockNewsletters[0],
+      {
+        id: "nl-2",
+        name: "Daily Briefing",
+        slug: "daily-briefing",
+        is_active: false,
+        extract_content: false,
+        senders: [{ id: "s-2", email: "brief@example.com" }],
+        entries_count: 1,
+      },
+    ]
+    mockedApi.getNewsletters.mockResolvedValue(twoNewsletters)
+    mockedApi.deleteNewsletter
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("Delete failed"))
+
+    render(<HomePage />)
+    await waitFor(() => {
+      expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /^Select$/i }))
+    fireEvent.click(screen.getByRole("button", { name: /Select all visible/i }))
+    fireEvent.click(screen.getByRole("button", { name: /^Delete$/i }))
+    expect(mockedApi.deleteNewsletter).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Delete/i }))
+
+    await waitFor(() => {
+      expect(mockedApi.deleteNewsletter).toHaveBeenCalledTimes(2)
+      expect(mockedApi.deleteNewsletter).toHaveBeenCalledWith("nl-1", { suppressToast: true })
+      expect(mockedApi.deleteNewsletter).toHaveBeenCalledWith("nl-2", { suppressToast: true })
+      expect(mockedToast.error).toHaveBeenCalledWith(
+        "Deleted 1 of 2 newsletters; 1 failed."
+      )
+      expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(2)
+    })
   })
 })

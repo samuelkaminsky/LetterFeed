@@ -63,7 +63,12 @@ ALLOWED_ATTRIBUTES = {
 
 # We keep tab (\x09), newline (\x0a), and carriage return (\x0d).
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_DIMENSION_PX_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$", re.IGNORECASE)
+_DIMENSION_PX_RE = re.compile(r"^\s*(\d+(?:\.\d+)?|\.\d+)\s*(?:px)?\s*$", re.IGNORECASE)
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_IMPORTANT_RE = re.compile(r"\s*!\s*important\s*$", re.IGNORECASE)
+_CSS_ZERO_DIM_RE = re.compile(
+    r"^\s*(?:0+(?:\.0+)?|\.0+)(?:px|pt|em|rem|%|cm|mm|in)?\s*$", re.IGNORECASE
+)
 _BLANK_LINE_RE = re.compile(r"\r?\n\s*\r?\n")
 _ANGLE_BRACKET_URL_RE = re.compile(r"<([^>]+)>")
 _ZERO_WIDTH_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u034f\u00ad]")
@@ -294,11 +299,59 @@ def _parse_dimension_px(value: object) -> float | None:
     return float(match.group(1)) if match else None
 
 
+def _parse_css_dimension_px(value: str) -> float | None:
+    """Parse an inline CSS width/height value into pixels, or return None."""
+    if _CSS_ZERO_DIM_RE.match(value):
+        return 0.0
+    return _parse_dimension_px(value)
+
+
+def _parse_style_dimensions_px(style: str) -> tuple[float | None, float | None]:
+    """Extract effective inline CSS width and height pixel values from a style string."""
+    cleaned = _CSS_COMMENT_RE.sub("", style)
+    width: float | None = None
+    height: float | None = None
+    width_important = False
+    height_important = False
+
+    for declaration in cleaned.split(";"):
+        prop, sep, raw_value = declaration.partition(":")
+        if not sep:
+            continue
+        prop_name = prop.strip().lower()
+        if prop_name not in ("width", "height"):
+            continue
+        is_important = _CSS_IMPORTANT_RE.search(raw_value) is not None
+        value_str = _CSS_IMPORTANT_RE.sub("", raw_value).strip()
+        parsed = _parse_css_dimension_px(value_str)
+        if prop_name == "width":
+            if is_important or not width_important:
+                width = parsed
+                width_important = width_important or is_important
+        else:
+            if is_important or not height_important:
+                height = parsed
+                height_important = height_important or is_important
+
+    return width, height
+
+
 def _is_tracking_pixel(tag: Tag) -> bool:
-    """Return True when an img tag has a width or height <= 1 pixel."""
+    """Return True when an img tag has explicit width or height <= 1px in attrs or inline CSS."""
+    if tag.name.lower() != "img":
+        return False
     width = _parse_dimension_px(tag.get("width"))
     height = _parse_dimension_px(tag.get("height"))
-    return (width is not None and width <= 1) or (height is not None and height <= 1)
+    if (width is not None and width <= 1) or (height is not None and height <= 1):
+        return True
+    style = tag.get("style")
+    if isinstance(style, str):
+        style_width, style_height = _parse_style_dimensions_px(style)
+        if (style_width is not None and style_width <= 1) or (
+            style_height is not None and style_height <= 1
+        ):
+            return True
+    return False
 
 
 def _matches_image_magic(mime_type: str, data: bytes) -> bool:

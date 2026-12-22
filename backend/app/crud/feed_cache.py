@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.logging import get_logger
 from app.crud.entries import get_metadata_version
 from app.models.feed_cache import FeedCache
+from app.models.newsletters import Newsletter
 
 logger = get_logger(__name__)
 
@@ -141,3 +142,37 @@ def delete_cached_feed(db: Session, feed_id: str) -> None:
         synchronize_session=False
     )
     db.commit()
+
+
+def prune_orphaned_feed_caches(db: Session) -> int:
+    """Delete FeedCache rows no longer tied to master, an existing newsletter, or a live tag."""
+    valid_keys: set[str] = set(feed_cache_keys("master"))
+    for nl_id, raw_tags in db.query(Newsletter.id, Newsletter.tags).all():
+        valid_keys.update(feed_cache_keys(nl_id))
+        if raw_tags:
+            for item in raw_tags.split(","):
+                normalized_tag = item.strip().lower()
+                if normalized_tag:
+                    valid_keys.update(feed_cache_keys(f"tag:{normalized_tag}"))
+
+    existing_keys = [row[0] for row in db.query(FeedCache.feed_id).all()]
+    orphan_keys = [key for key in existing_keys if key not in valid_keys]
+    if not orphan_keys:
+        return 0
+
+    with _feed_memory_cache_lock:
+        for key in orphan_keys:
+            _feed_memory_cache.pop(key, None)
+            _feed_gzip_cache.pop(key, None)
+
+    deleted = 0
+    chunk_size = 500
+    for start in range(0, len(orphan_keys), chunk_size):
+        chunk = orphan_keys[start : start + chunk_size]
+        deleted += (
+            db.query(FeedCache)
+            .filter(FeedCache.feed_id.in_(chunk))
+            .delete(synchronize_session=False)
+        )
+    db.commit()
+    return deleted

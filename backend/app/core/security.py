@@ -16,12 +16,14 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 SECURITY_HEADERS: Final[dict[str, str]] = {
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 }
 
+_DEV_DOCS_PATHS: Final[frozenset[str]] = frozenset({"/docs", "/redoc", "/openapi.json"})
 _SAFE_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
 _ALLOWED_FETCH_SITES: Final[frozenset[str]] = frozenset({"same-origin", "none"})
 
@@ -157,10 +159,16 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        path_obj = scope.get("path", "")
+        path = path_obj if isinstance(path_obj, str) else ""
+        skip_csp = not env_settings.production and path in _DEV_DOCS_PATHS
+
         async def send_with_security_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 for name, value in SECURITY_HEADERS.items():
+                    if skip_csp and name == "Content-Security-Policy":
+                        continue
                     if name not in headers:
                         headers[name] = value
             await send(message)

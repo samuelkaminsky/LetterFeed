@@ -6,6 +6,7 @@ import { toast } from "sonner"
 import withAuth from "@/components/withAuth"
 import { useAuth } from "@/hooks/useAuth"
 import {
+  deleteNewsletter,
   getNewsletters,
   getSettings,
   getImapFolders,
@@ -15,6 +16,7 @@ import {
   type DiscoveredSender,
   type Newsletter,
   type NewsletterCreate,
+  type NewsletterUpdate,
   type Settings as AppSettings,
   type SyncStatus,
 } from "@/lib/api"
@@ -29,6 +31,26 @@ import { NewsletterDialog } from "@/components/letterfeed/NewsletterDialog"
 import { SettingsDialog } from "@/components/letterfeed/SettingsDialog"
 import { EntriesDialog } from "@/components/letterfeed/EntriesDialog"
 import { DiscoverDialog } from "@/components/letterfeed/DiscoverDialog"
+
+function toNewsletterUpdatePayload(newsletter: Newsletter, isActive: boolean): NewsletterUpdate {
+  return {
+    name: newsletter.name,
+    slug: newsletter.slug,
+    is_active: isActive,
+    sender_emails: newsletter.senders.map((sender) => sender.email),
+    search_folder: newsletter.search_folder ?? null,
+    move_to_folder: newsletter.move_to_folder ?? null,
+    mark_as_read: newsletter.mark_as_read ?? null,
+    keep_in_folder: newsletter.keep_in_folder ?? false,
+    extract_content: newsletter.extract_content,
+    tags: newsletter.tags ?? [],
+    subject_filter: newsletter.subject_filter ?? null,
+    list_id_filter: newsletter.list_id_filter ?? null,
+    icon_url: newsletter.icon_url ?? null,
+    strip_after_text: newsletter.strip_after_text ?? null,
+    subject_strip_prefix: newsletter.subject_strip_prefix ?? null,
+  }
+}
 
 async function safeFetchSyncStatus(): Promise<SyncStatus | null> {
   if (typeof getSyncStatus !== "function") {
@@ -192,23 +214,7 @@ function LetterFeedApp() {
   const handleToggleActive = async (newsletter: Newsletter) => {
     const nextActive = !newsletter.is_active
     try {
-      await updateNewsletter(newsletter.id, {
-        name: newsletter.name,
-        slug: newsletter.slug,
-        is_active: nextActive,
-        sender_emails: newsletter.senders.map((sender) => sender.email),
-        search_folder: newsletter.search_folder ?? null,
-        move_to_folder: newsletter.move_to_folder ?? null,
-        mark_as_read: newsletter.mark_as_read ?? null,
-        keep_in_folder: newsletter.keep_in_folder ?? false,
-        extract_content: newsletter.extract_content,
-        tags: newsletter.tags ?? [],
-        subject_filter: newsletter.subject_filter ?? null,
-        list_id_filter: newsletter.list_id_filter ?? null,
-        icon_url: newsletter.icon_url ?? null,
-        strip_after_text: newsletter.strip_after_text ?? null,
-        subject_strip_prefix: newsletter.subject_strip_prefix ?? null,
-      })
+      await updateNewsletter(newsletter.id, toNewsletterUpdatePayload(newsletter, nextActive))
       toast.success(`${nextActive ? "Resumed" : "Paused"} ${newsletter.name}.`)
       void fetchData()
     } catch (error) {
@@ -217,6 +223,57 @@ function LetterFeedApp() {
         toast.error(error instanceof Error ? error.message : "Failed to update newsletter.")
       }
     }
+  }
+
+  const handleBulkToggleActive = async (targets: Newsletter[], active: boolean) => {
+    if (targets.length === 0) return
+    const results = await Promise.allSettled(
+      targets.map((newsletter) =>
+        updateNewsletter(newsletter.id, toNewsletterUpdatePayload(newsletter, active), {
+          suppressToast: true,
+        })
+      )
+    )
+    const succeeded = results.filter((result) => result.status === "fulfilled").length
+    const failed = results.length - succeeded
+    const actionLabel = active ? "Resumed" : "Paused"
+    if (failed === 0) {
+      toast.success(
+        `${actionLabel} ${succeeded} newsletter${succeeded === 1 ? "" : "s"}.`
+      )
+    } else if (succeeded > 0) {
+      toast.error(
+        `${actionLabel} ${succeeded} of ${targets.length} newsletters; ${failed} failed.`
+      )
+    } else {
+      toast.error(
+        `Failed to ${active ? "resume" : "pause"} ${failed} newsletter${failed === 1 ? "" : "s"}.`
+      )
+    }
+    await fetchData()
+  }
+
+  const handleBulkDelete = async (targets: Newsletter[]) => {
+    if (targets.length === 0) return
+    const results = await Promise.allSettled(
+      targets.map((newsletter) => deleteNewsletter(newsletter.id, { suppressToast: true }))
+    )
+    const succeeded = results.filter((result) => result.status === "fulfilled").length
+    const failed = results.length - succeeded
+    if (failed === 0) {
+      toast.success(
+        `Deleted ${succeeded} newsletter${succeeded === 1 ? "" : "s"}.`
+      )
+    } else if (succeeded > 0) {
+      toast.error(
+        `Deleted ${succeeded} of ${targets.length} newsletters; ${failed} failed.`
+      )
+    } else {
+      toast.error(
+        `Failed to delete ${failed} newsletter${failed === 1 ? "" : "s"}.`
+      )
+    }
+    await fetchData()
   }
 
   const handleReprocessNewsletter = async (newsletter: Newsletter) => {
@@ -271,6 +328,8 @@ function LetterFeedApp() {
             onToggleActive={handleToggleActive}
             onViewEntries={setEntriesNewsletter}
             onReprocess={handleReprocessNewsletter}
+            onBulkToggleActive={handleBulkToggleActive}
+            onBulkDelete={handleBulkDelete}
             reprocessingNewsletterId={reprocessingNewsletterId}
             isAuthEnabled={isAuthEnabled}
             masterFeedToken={settings?.master_feed_token}

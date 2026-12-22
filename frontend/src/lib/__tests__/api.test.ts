@@ -622,17 +622,36 @@ describe("API Functions", () => {
       })
     })
 
-    it("calls previewExtractHtml and returns backup download URL", async () => {
+    it("calls previewExtractHtml with optional strip_after_text and returns backup download URL", async () => {
       const response = { raw_sanitized: "<p>raw</p>", extracted: "<p>clean</p>" }
       mockFetch(response)
 
       await expect(previewExtractHtml("<div>raw</div>")).resolves.toEqual(response)
-      expect(fetch).toHaveBeenCalledWith(`${API_BASE_URL}/newsletters/preview-extract`, {
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/preview-extract`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ html: "<div>raw</div>" }),
         credentials: "same-origin",
       })
+
+      mockFetch(response)
+      await expect(previewExtractHtml("<div>raw</div>", "   ")).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/preview-extract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ html: "<div>raw</div>" }),
+        credentials: "same-origin",
+      })
+
+      mockFetch(response)
+      await expect(previewExtractHtml("<div>raw</div>", "  Unsubscribe  ")).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/preview-extract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ html: "<div>raw</div>", strip_after_text: "Unsubscribe" }),
+        credentials: "same-origin",
+      })
+
       expect(getBackupDownloadUrl()).toBe(`${API_BASE_URL}/imap/backup`)
     })
 
