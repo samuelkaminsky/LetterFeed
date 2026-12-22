@@ -13,7 +13,7 @@ from app.core.database import get_db
 from app.core.logging import get_logger
 from app.crud.entries import (
     get_latest_entry_timestamp_cached,
-    get_latest_entry_timestamp_for_newsletters,
+    get_latest_entry_timestamp_for_tag_cached,
     get_metadata_updated_at,
 )
 from app.crud.feed_cache import (
@@ -22,7 +22,10 @@ from app.crud.feed_cache import (
     get_gzipped_feed,
     set_cached_feed,
 )
-from app.crud.newsletters import get_newsletter_identity, get_newsletters_by_tag
+from app.crud.newsletters import (
+    get_newsletter_identity,
+    get_newsletter_ids_by_tag_cached,
+)
 from app.crud.settings import get_master_feed_token
 from app.services.feed_generator import (
     FEED_MEDIA_TYPES,
@@ -253,15 +256,16 @@ def get_tag_feed(
         db, token, f"tag feed '{normalized_tag}'"
     )
 
-    newsletters = get_newsletters_by_tag(db, normalized_tag)
-    if not newsletters:
+    newsletter_ids = get_newsletter_ids_by_tag_cached(db, normalized_tag)
+    if not newsletter_ids:
         raise HTTPException(status_code=404, detail="Tag not found")
 
     logger.info(
         f"Generating tag feed for tag='{normalized_tag}' (format={feed_format})"
     )
-    newsletter_ids = [nl.id for nl in newsletters]
-    latest_timestamp = get_latest_entry_timestamp_for_newsletters(db, newsletter_ids)
+    latest_timestamp = get_latest_entry_timestamp_for_tag_cached(
+        db, normalized_tag, newsletter_ids
+    )
     cache_key = _format_cache_key(f"tag:{normalized_tag}", feed_format)
 
     return _conditional_feed_response(
@@ -276,6 +280,7 @@ def get_tag_feed(
             request=request,
             limit=settings.master_feed_limit,
             feed_format=feed_format,
+            newsletter_ids=newsletter_ids,
         ),
         is_head=(request.method == "HEAD"),
         auth_enabled=auth_enabled,

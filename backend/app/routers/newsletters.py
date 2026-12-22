@@ -8,7 +8,11 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.logging import get_logger
-from app.core.sanitization import sanitize_html, strip_control_chars
+from app.core.sanitization import (
+    sanitize_html,
+    strip_after_marker,
+    strip_control_chars,
+)
 from app.crud.entries import create_entry, delete_entry, get_entries_by_newsletter
 from app.crud.feed_cache import delete_cached_feed
 from app.crud.newsletters import (
@@ -40,6 +44,7 @@ from app.schemas.newsletters import (
     ReprocessResponse,
 )
 from app.services.email_processor import (
+    ProcessingInProgressError,
     backfill_newsletter_emails,
     reextract_newsletter_entries,
     reprocess_newsletter_emails,
@@ -94,6 +99,11 @@ def preview_extract_html(payload: PreviewExtractRequest) -> PreviewExtractRespon
     except Exception as e:
         logger.warning(f"Readability extraction failed during preview: {e}")
         extracted = raw_sanitized
+
+    if payload.strip_after_text and payload.strip_after_text.strip():
+        raw_sanitized = strip_after_marker(raw_sanitized, payload.strip_after_text)
+        extracted = strip_after_marker(extracted, payload.strip_after_text)
+
     return PreviewExtractResponse(raw_sanitized=raw_sanitized, extracted=extracted)
 
 
@@ -292,6 +302,9 @@ def backfill_newsletter(
         return backfill_newsletter_emails(
             db, newsletter_id, days=payload.days, limit=payload.limit
         )
+    except ProcessingInProgressError as exc:
+        logger.warning(f"Backfill rejected for newsletter_id={newsletter_id}: {exc}")
+        raise HTTPException(status_code=409, detail=str(exc))
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
@@ -319,6 +332,9 @@ def reprocess_newsletter(
         return reprocess_newsletter_emails(
             db, newsletter_id, days=payload.days, limit=payload.limit
         )
+    except ProcessingInProgressError as exc:
+        logger.warning(f"Reprocess rejected for newsletter_id={newsletter_id}: {exc}")
+        raise HTTPException(status_code=409, detail=str(exc))
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:

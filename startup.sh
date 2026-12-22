@@ -279,6 +279,10 @@ try:
     dst = sqlite3.connect(tmp_path)
     try:
         src.backup(dst)
+        check_rows = dst.execute("PRAGMA quick_check;").fetchall()
+        if check_rows != [("ok",)]:
+            print(f"ERROR: SQLite backup integrity check failed: {check_rows}", file=sys.stderr)
+            sys.exit(1)
     finally:
         dst.close()
 finally:

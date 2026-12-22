@@ -22,14 +22,28 @@ jest.mock("../NewsletterCard", () => ({
   NewsletterCard: ({
     newsletter,
     isAuthEnabled,
+    isSelectionMode,
+    isSelected,
+    onToggleSelect,
   }: {
     newsletter: Newsletter
     isAuthEnabled?: boolean
+    isSelectionMode?: boolean
+    isSelected?: boolean
+    onToggleSelect?: (newsletter: Newsletter) => void
   }) => (
     <div
       data-testid={`newsletter-card-${newsletter.id}`}
       data-auth-enabled={String(isAuthEnabled)}
     >
+      {isSelectionMode && (
+        <input
+          type="checkbox"
+          aria-label={`Select ${newsletter.name}`}
+          checked={Boolean(isSelected)}
+          onChange={() => onToggleSelect?.(newsletter)}
+        />
+      )}
       {newsletter.name}
     </div>
   ),
@@ -275,5 +289,92 @@ describe("NewsletterList", () => {
     expect(screen.queryByText("Stale Paused")).not.toBeInTheDocument()
     expect(screen.queryByText("Fresh Active")).not.toBeInTheDocument()
     expect(screen.queryByText("Never Received")).not.toBeInTheDocument()
+  })
+
+  it("toggles selection mode, selects visible newsletters, and triggers bulk Pause and Resume", async () => {
+    const onBulkToggleActive = jest.fn().mockResolvedValue(undefined)
+    render(
+      <NewsletterList
+        newsletters={mockNewsletters}
+        onEditNewsletter={() => {}}
+        onBulkToggleActive={onBulkToggleActive}
+      />
+    )
+
+    expect(screen.queryByRole("region", { name: "Bulk actions" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
+
+    const selectBtn = screen.getByRole("button", { name: /^Select$/i })
+    fireEvent.click(selectBtn)
+    expect(selectBtn).toHaveAttribute("aria-pressed", "true")
+    expect(screen.getByTestId("bulk-selected-count")).toHaveTextContent("0 selected")
+    expect(screen.getByRole("button", { name: /^Pause$/i })).toBeDisabled()
+    expect(screen.getByRole("button", { name: /^Resume$/i })).toBeDisabled()
+
+    // Filter to "tech" tag (Alpha Tech and Gamma Digest) and select all visible
+    fireEvent.click(screen.getByRole("button", { name: "tech" }))
+    fireEvent.click(screen.getByRole("button", { name: /Select all visible/i }))
+    expect(screen.getByTestId("bulk-selected-count")).toHaveTextContent("2 selected")
+    expect(screen.getByRole("checkbox", { name: "Select Alpha Tech" })).toBeChecked()
+    expect(screen.getByRole("checkbox", { name: "Select Gamma Digest" })).toBeChecked()
+
+    fireEvent.click(screen.getByRole("button", { name: /^Pause$/i }))
+    await waitFor(() => {
+      expect(onBulkToggleActive).toHaveBeenCalledTimes(1)
+      expect(onBulkToggleActive).toHaveBeenCalledWith(
+        [mockNewsletters[0], mockNewsletters[2]],
+        false
+      )
+      expect(screen.getByTestId("bulk-selected-count")).toHaveTextContent("0 selected")
+    })
+
+    // Select single item and Resume
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Alpha Tech" }))
+    expect(screen.getByTestId("bulk-selected-count")).toHaveTextContent("1 selected")
+    fireEvent.click(screen.getByRole("button", { name: /^Resume$/i }))
+    await waitFor(() => {
+      expect(onBulkToggleActive).toHaveBeenLastCalledWith([mockNewsletters[0]], true)
+    })
+
+    // Clear selection and exit selection mode
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Gamma Digest" }))
+    expect(screen.getByTestId("bulk-selected-count")).toHaveTextContent("1 selected")
+    fireEvent.click(screen.getByRole("button", { name: /Clear selection/i }))
+    expect(screen.getByTestId("bulk-selected-count")).toHaveTextContent("0 selected")
+
+    fireEvent.click(selectBtn)
+    expect(screen.queryByRole("region", { name: "Bulk actions" })).not.toBeInTheDocument()
+  })
+
+  it("requires inline confirmation before triggering bulk delete", async () => {
+    const onBulkDelete = jest.fn().mockResolvedValue(undefined)
+    render(
+      <NewsletterList
+        newsletters={mockNewsletters}
+        onEditNewsletter={() => {}}
+        onBulkDelete={onBulkDelete}
+      />
+    )
+
+    fireEvent.click(screen.getByRole("button", { name: /^Select$/i }))
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Alpha Tech" }))
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select Beta Finance" }))
+
+    fireEvent.click(screen.getByRole("button", { name: /^Delete$/i }))
+    expect(onBulkDelete).not.toHaveBeenCalled()
+    expect(screen.getByText("Delete 2 newsletters?")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /^Cancel$/i })).toHaveFocus()
+
+    fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }))
+    expect(onBulkDelete).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole("button", { name: /^Delete$/i }))
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Delete/i }))
+
+    await waitFor(() => {
+      expect(onBulkDelete).toHaveBeenCalledTimes(1)
+      expect(onBulkDelete).toHaveBeenCalledWith([mockNewsletters[0], mockNewsletters[1]])
+      expect(screen.getByTestId("bulk-selected-count")).toHaveTextContent("0 selected")
+    })
   })
 })

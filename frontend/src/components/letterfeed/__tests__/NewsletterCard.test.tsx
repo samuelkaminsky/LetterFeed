@@ -270,4 +270,40 @@ describe("NewsletterCard", () => {
     )
     expect(screen.queryByText("Stale")).not.toBeInTheDocument()
   })
+
+  it("renders accessible selection checkbox only in selection mode and invokes onToggleSelect", () => {
+    const handleToggleSelect = jest.fn()
+    const { rerender } = render(
+      <NewsletterCard newsletter={mockNewsletter} onEdit={jest.fn()} />
+    )
+    expect(screen.queryByRole("checkbox", { name: "Select Tech Weekly" })).not.toBeInTheDocument()
+
+    rerender(
+      <NewsletterCard
+        newsletter={mockNewsletter}
+        onEdit={jest.fn()}
+        isSelectionMode={true}
+        isSelected={false}
+        onToggleSelect={handleToggleSelect}
+      />
+    )
+    const checkbox = screen.getByRole("checkbox", { name: "Select Tech Weekly" })
+    expect(checkbox).toBeInTheDocument()
+    expect(checkbox).not.toBeChecked()
+
+    fireEvent.click(checkbox)
+    expect(handleToggleSelect).toHaveBeenCalledTimes(1)
+    expect(handleToggleSelect).toHaveBeenCalledWith(mockNewsletter)
+
+    rerender(
+      <NewsletterCard
+        newsletter={mockNewsletter}
+        onEdit={jest.fn()}
+        isSelectionMode={true}
+        isSelected={true}
+        onToggleSelect={handleToggleSelect}
+      />
+    )
+    expect(screen.getByRole("checkbox", { name: "Select Tech Weekly" })).toBeChecked()
+  })
 })

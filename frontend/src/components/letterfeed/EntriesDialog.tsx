@@ -10,7 +10,16 @@ import {
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { ExternalLink, Loader2, RefreshCw, Sparkles, Trash2 } from "lucide-react"
+import { Input } from "@/components/ui/input"
+import {
+  ExternalLink,
+  Image as ImageIcon,
+  ImageOff,
+  Loader2,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+} from "lucide-react"
 import {
   deleteNewsletterEntry,
   getNewsletterEntries,
@@ -24,8 +33,27 @@ import { formatDateTime, isToastedError } from "@/lib/utils"
 import { toast } from "sonner"
 
 const PAGE_SIZE = 20
+const BLOCKED_IMAGES_CSP =
+  "default-src 'none'; img-src data:; style-src 'unsafe-inline';"
+const ALLOWED_IMAGES_CSP =
+  "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline';"
+const REMOTE_IMAGE_RE = /<img\b[^>]*\bsrc\s*=\s*(?:["']\s*https?:\/\/|https?:\/\/)/i
 
 type PreviewMode = "raw_sanitized" | "extracted"
+
+interface CachedPreview {
+  result: PreviewExtractResponse
+  stripAfterText: string
+}
+
+function hasRemoteImages(html: string): boolean {
+  return REMOTE_IMAGE_RE.test(html)
+}
+
+function buildSandboxedSrcDoc(html: string, loadRemoteImages: boolean): string {
+  const csp = loadRemoteImages ? ALLOWED_IMAGES_CSP : BLOCKED_IMAGES_CSP
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"></head><body>${html}</body></html>`
+}
 
 function isSafeHttpUrl(url?: string | null): url is string {
   if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
@@ -58,9 +86,13 @@ export function EntriesDialog({
   const [hasMore, setHasMore] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)
-  const [previewCache, setPreviewCache] = useState<Record<string, PreviewExtractResponse>>({})
+  const [previewCache, setPreviewCache] = useState<Record<string, CachedPreview>>({})
   const [previewMode, setPreviewMode] = useState<PreviewMode>("extracted")
   const [isExtracting, setIsExtracting] = useState(false)
+  const [loadRemoteImages, setLoadRemoteImages] = useState(false)
+  const [testStripAfterText, setTestStripAfterText] = useState(
+    newsletter?.strip_after_text ?? ""
+  )
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
   const [isConfirmingReextract, setIsConfirmingReextract] = useState(false)
@@ -70,6 +102,7 @@ export function EntriesDialog({
   const reextractRequestIdRef = useRef(0)
 
   const newsletterId = newsletter?.id ?? null
+  const newsletterStripAfterText = newsletter?.strip_after_text ?? ""
 
   // Reset dialog state when opening or switching newsletters (adjusting state on prop change).
   const [prevProps, setPrevProps] = useState({ isOpen, newsletterId })
@@ -85,6 +118,8 @@ export function EntriesDialog({
       setPreviewCache({})
       setPreviewMode("extracted")
       setIsExtracting(false)
+      setLoadRemoteImages(false)
+      setTestStripAfterText(newsletterStripAfterText)
       setIsConfirmingDelete(false)
       setIsDeleting(false)
       setIsConfirmingReextract(false)
@@ -122,7 +157,12 @@ export function EntriesDialog({
   }, [isOpen, newsletterId])
 
   const selectedEntry = entries.find((entry) => entry.id === selectedEntryId) ?? entries[0] ?? null
-  const currentPreview = selectedEntry ? previewCache[selectedEntry.id] : undefined
+  const currentCachedPreview = selectedEntry ? previewCache[selectedEntry.id] : undefined
+  const currentPreview = currentCachedPreview?.result
+  const normalizedCutoff = testStripAfterText.trim()
+  const isCutoffDirty = Boolean(
+    currentCachedPreview && currentCachedPreview.stripAfterText !== normalizedCutoff
+  )
 
   const previewHtml = selectedEntry
     ? currentPreview
@@ -131,6 +171,9 @@ export function EntriesDialog({
         : currentPreview.raw_sanitized
       : selectedEntry.body
     : ""
+
+  const sandboxedSrcDoc = buildSandboxedSrcDoc(previewHtml, loadRemoteImages)
+  const showRemoteImageToggle = loadRemoteImages || hasRemoteImages(previewHtml)
 
   const previewModeLabel = currentPreview
     ? previewMode === "extracted"
@@ -142,6 +185,7 @@ export function EntriesDialog({
     if (entryId !== selectedEntry?.id) {
       extractRequestIdRef.current += 1
       setIsExtracting(false)
+      setLoadRemoteImages(false)
     }
     setSelectedEntryId(entryId)
     setIsConfirmingDelete(false)
@@ -173,20 +217,26 @@ export function EntriesDialog({
 
   const handleTestReadability = async () => {
     if (!selectedEntry) return
-    if (previewCache[selectedEntry.id]) {
+    const cached = previewCache[selectedEntry.id]
+    if (cached && cached.stripAfterText === normalizedCutoff) {
       setPreviewMode((prev) => (prev === "extracted" ? "raw_sanitized" : "extracted"))
       return
     }
     const requestId = ++extractRequestIdRef.current
+    const cutoffForRequest = normalizedCutoff
     setIsExtracting(true)
     try {
-      const result = await previewExtractHtml(selectedEntry.body)
+      const result = cutoffForRequest
+        ? await previewExtractHtml(selectedEntry.body, cutoffForRequest)
+        : await previewExtractHtml(selectedEntry.body)
       if (extractRequestIdRef.current !== requestId) return
       setPreviewCache((prev) => ({
         ...prev,
-        [selectedEntry.id]: result,
+        [selectedEntry.id]: { result, stripAfterText: cutoffForRequest },
       }))
-      setPreviewMode("extracted")
+      if (!cached) {
+        setPreviewMode("extracted")
+      }
     } catch (error) {
       if (extractRequestIdRef.current !== requestId) return
       console.error("Failed to preview readability extraction:", error)
@@ -256,6 +306,7 @@ export function EntriesDialog({
       const remaining = entries.filter((entry) => entry.id !== selectedEntry.id)
       setEntries(remaining)
       setSelectedEntryId(remaining[0]?.id ?? null)
+      setLoadRemoteImages(false)
       setIsConfirmingDelete(false)
       toast.success("Entry deleted.")
       onEntryDeleted?.()
@@ -379,9 +430,11 @@ export function EntriesDialog({
                         )}
                         <span>
                           {currentPreview
-                            ? previewMode === "extracted"
-                              ? "Show Raw Sanitized"
-                              : "Show Extracted"
+                            ? isCutoffDirty
+                              ? "Apply Preview"
+                              : previewMode === "extracted"
+                                ? "Show Raw Sanitized"
+                                : "Show Extracted"
                             : "Test Readability Extraction"}
                         </span>
                       </Button>
@@ -413,6 +466,30 @@ export function EntriesDialog({
                             Extracted
                           </button>
                         </div>
+                      )}
+
+                      {showRemoteImageToggle && (
+                        <Button
+                          type="button"
+                          variant={loadRemoteImages ? "secondary" : "outline"}
+                          size="sm"
+                          aria-pressed={loadRemoteImages}
+                          onClick={() => setLoadRemoteImages((prev) => !prev)}
+                          title={
+                            loadRemoteImages
+                              ? "Block remote images in preview"
+                              : "Remote images are blocked by default to protect privacy"
+                          }
+                        >
+                          {loadRemoteImages ? (
+                            <ImageOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <ImageIcon className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {loadRemoteImages ? "Hide Remote Images" : "Load Remote Images"}
+                          </span>
+                        </Button>
                       )}
 
                       {isConfirmingReextract ? (
@@ -497,11 +574,35 @@ export function EntriesDialog({
                       </Button>
                     )}
                   </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label
+                      htmlFor="entries-test-strip-after"
+                      className="text-xs text-muted-foreground whitespace-nowrap"
+                    >
+                      Test footer cutoff
+                    </label>
+                    <Input
+                      id="entries-test-strip-after"
+                      type="text"
+                      value={testStripAfterText}
+                      onChange={(e) => setTestStripAfterText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && (!currentCachedPreview || isCutoffDirty)) {
+                          e.preventDefault()
+                          void handleTestReadability()
+                        }
+                      }}
+                      placeholder="Optional text to strip after..."
+                      disabled={isExtracting || isDeleting || isReextracting}
+                      className="h-7 text-xs flex-1 min-w-[180px]"
+                    />
+                  </div>
                 </div>
 
                 <iframe
                   sandbox=""
-                  srcDoc={previewHtml}
+                  srcDoc={sandboxedSrcDoc}
                   title={`Preview of ${selectedEntry.subject || "entry"}`}
                   className="w-full h-[360px] rounded-md border border-border bg-white"
                 />
