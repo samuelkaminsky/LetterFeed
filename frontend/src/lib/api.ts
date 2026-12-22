@@ -55,6 +55,49 @@ export interface ReprocessResponse {
     folders_scanned: string[];
 }
 
+export interface EntrySearchResult {
+    id: string;
+    newsletter_id: string;
+    newsletter_name: string;
+    subject: string;
+    snippet: string;
+    body: string;
+    received_at: string;
+    url?: string | null;
+}
+
+export interface EntrySearchResponse {
+    query: string;
+    total: number;
+    limit: number;
+    offset: number;
+    results: EntrySearchResult[];
+}
+
+export type NewsletterJobKind = "backfill" | "reprocess";
+export type NewsletterJobState = "running" | "completed" | "failed";
+
+export interface NewsletterJobStatus {
+    job_id: string;
+    kind: NewsletterJobKind;
+    newsletter_id: string;
+    status: NewsletterJobState;
+    checked: number;
+    updated: number;
+    ingested: number;
+    skipped_existing: number;
+    folders_scanned: string[];
+    current_folder: string | null;
+    error: string | null;
+    started_at: string;
+    finished_at: string | null;
+}
+
+export interface PreviewExtractOptions {
+    stripAfterText?: string | null;
+    stripBeforeText?: string | null;
+}
+
 export interface PreviewExtractResponse {
     raw_sanitized: string;
     extracted: string;
@@ -101,6 +144,7 @@ export interface NewsletterConfigItem {
     subject_filter?: string | null;
     list_id_filter?: string | null;
     icon_url?: string | null;
+    strip_before_text?: string | null;
     strip_after_text?: string | null;
     subject_strip_prefix?: string | null;
 }
@@ -139,8 +183,10 @@ export interface Newsletter {
   subject_filter?: string | null
   list_id_filter?: string | null
   icon_url?: string | null
+  strip_before_text?: string | null
   strip_after_text?: string | null
   subject_strip_prefix?: string | null
+  unsubscribe_url?: string | null
   last_received_at?: string | null
 }
 
@@ -158,6 +204,7 @@ export interface NewsletterCreate {
     subject_filter?: string | null;
     list_id_filter?: string | null;
     icon_url?: string | null;
+    strip_before_text?: string | null;
     strip_after_text?: string | null;
     subject_strip_prefix?: string | null;
 }
@@ -176,6 +223,7 @@ export interface NewsletterUpdate {
     subject_filter?: string | null;
     list_id_filter?: string | null;
     icon_url?: string | null;
+    strip_before_text?: string | null;
     strip_after_text?: string | null;
     subject_strip_prefix?: string | null;
 }
@@ -460,6 +508,26 @@ export async function backfillNewsletter(
     );
 }
 
+export async function startAsyncBackfill(
+    id: string,
+    options: { days?: number; limit?: number } = {}
+): Promise<NewsletterJobStatus> {
+    return fetcher<NewsletterJobStatus>(
+        `${API_BASE_URL}/newsletters/${encodeURIComponent(id)}/backfill/async`,
+        {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+                days: options.days ?? 7,
+                limit: options.limit ?? 10,
+            }),
+        },
+        "Failed to start newsletter backfill"
+    );
+}
+
 export async function reprocessNewsletter(
     id: string,
     options: { days?: number; limit?: number } = {}
@@ -477,6 +545,57 @@ export async function reprocessNewsletter(
             }),
         },
         "Failed to reprocess newsletter feed"
+    );
+}
+
+export async function startAsyncReprocess(
+    id: string,
+    options: { days?: number; limit?: number } = {}
+): Promise<NewsletterJobStatus> {
+    return fetcher<NewsletterJobStatus>(
+        `${API_BASE_URL}/newsletters/${encodeURIComponent(id)}/reprocess/async`,
+        {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+                days: options.days ?? 30,
+                limit: options.limit ?? 25,
+            }),
+        },
+        "Failed to start newsletter reprocess"
+    );
+}
+
+export async function getNewsletterJob(jobId: string): Promise<NewsletterJobStatus> {
+    return fetcher<NewsletterJobStatus>(
+        `${API_BASE_URL}/newsletters/jobs/${encodeURIComponent(jobId)}`,
+        {},
+        "Failed to fetch job status",
+        { suppressToast: true }
+    );
+}
+
+export async function searchEntries(
+    query: string,
+    options: { newsletterId?: string | null; limit?: number; offset?: number } = {}
+): Promise<EntrySearchResponse> {
+    const params = new URLSearchParams();
+    params.set("q", query.trim());
+    if (options.newsletterId && options.newsletterId.trim()) {
+        params.set("newsletter_id", options.newsletterId.trim());
+    }
+    if (options.limit !== undefined) {
+        params.set("limit", String(options.limit));
+    }
+    if (options.offset !== undefined) {
+        params.set("offset", String(options.offset));
+    }
+    return fetcher<EntrySearchResponse>(
+        `${API_BASE_URL}/entries/search?${params.toString()}`,
+        {},
+        "Failed to search entries"
     );
 }
 
@@ -507,12 +626,25 @@ export async function deleteNewsletterEntry(
 
 export async function previewExtractHtml(
     html: string,
-    stripAfterText?: string | null
+    options?: string | PreviewExtractOptions | null
 ): Promise<PreviewExtractResponse> {
+    const stripAfterText =
+        typeof options === "string" ? options : options?.stripAfterText;
+    const stripBeforeText =
+        typeof options === "string" ? undefined : options?.stripBeforeText;
     const trimmedStripAfter = stripAfterText?.trim();
-    const payload: { html: string; strip_after_text?: string } = trimmedStripAfter
-        ? { html, strip_after_text: trimmedStripAfter }
-        : { html };
+    const trimmedStripBefore = stripBeforeText?.trim();
+    const payload: {
+        html: string;
+        strip_after_text?: string;
+        strip_before_text?: string;
+    } = { html };
+    if (trimmedStripAfter) {
+        payload.strip_after_text = trimmedStripAfter;
+    }
+    if (trimmedStripBefore) {
+        payload.strip_before_text = trimmedStripBefore;
+    }
     return fetcher<PreviewExtractResponse>(`${API_BASE_URL}/newsletters/preview-extract`, {
         method: 'POST',
         headers: {

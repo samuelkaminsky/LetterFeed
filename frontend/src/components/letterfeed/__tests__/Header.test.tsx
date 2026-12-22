@@ -78,6 +78,19 @@ describe("Header", () => {
     expect(onOpenDiscover).toHaveBeenCalledTimes(1)
   })
 
+  it("renders Search Entries button when onOpenSearch is provided and calls it on click", () => {
+    const onOpenSearch = jest.fn()
+    render(
+      <Header
+        onOpenAddNewsletter={onOpenAddNewsletter}
+        onOpenSearch={onOpenSearch}
+        onOpenSettings={onOpenSettings}
+      />
+    )
+    fireEvent.click(screen.getByRole("button", { name: /Search Entries/i }))
+    expect(onOpenSearch).toHaveBeenCalledTimes(1)
+  })
+
   it("cycles theme preference system -> light -> dark -> system and updates root classes", () => {
     render(
       <Header

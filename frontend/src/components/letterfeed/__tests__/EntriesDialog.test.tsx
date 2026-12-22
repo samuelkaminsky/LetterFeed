@@ -214,19 +214,20 @@ describe("EntriesDialog", () => {
     expect(iframe.getAttribute("srcdoc")).toContain("<article>Clean extracted body</article>")
   })
 
-  it("initializes footer cutoff from newsletter.strip_after_text and re-runs preview when cutoff changes", async () => {
+  it("initializes header and footer cutoffs from newsletter and re-runs preview when either changes", async () => {
     const newsletterWithCutoff: api.Newsletter = {
       ...mockNewsletter,
+      strip_before_text: "View in browser",
       strip_after_text: "Forwarded this email?",
     }
     mockedApi.previewExtractHtml
       .mockResolvedValueOnce({
-        raw_sanitized: "<div>Raw with initial cutoff</div>",
-        extracted: "<article>Extracted with initial cutoff</article>",
+        raw_sanitized: "<div>Raw with initial cutoffs</div>",
+        extracted: "<article>Extracted with initial cutoffs</article>",
       })
       .mockResolvedValueOnce({
-        raw_sanitized: "<div>Raw with custom cutoff</div>",
-        extracted: "<article>Extracted with custom cutoff</article>",
+        raw_sanitized: "<div>Raw with custom cutoffs</div>",
+        extracted: "<article>Extracted with custom cutoffs</article>",
       })
       .mockResolvedValueOnce({
         raw_sanitized: "<div>Raw with no cutoff</div>",
@@ -242,6 +243,7 @@ describe("EntriesDialog", () => {
     )
 
     await waitFor(() => {
+      expect(screen.getByLabelText("Test header cutoff")).toHaveValue("View in browser")
       expect(screen.getByLabelText("Test footer cutoff")).toHaveValue("Forwarded this email?")
     })
 
@@ -249,15 +251,21 @@ describe("EntriesDialog", () => {
     await waitFor(() => {
       expect(mockedApi.previewExtractHtml).toHaveBeenLastCalledWith(
         mockEntries[0].body,
-        "Forwarded this email?"
+        {
+          stripBeforeText: "View in browser",
+          stripAfterText: "Forwarded this email?",
+        }
       )
       expect(
         screen.getByTitle("Preview of Issue #42: AI Compilers").getAttribute("srcdoc")
-      ).toContain("<article>Extracted with initial cutoff</article>")
+      ).toContain("<article>Extracted with initial cutoffs</article>")
     })
 
-    // Switch to Raw Sanitized, then change cutoff -> button becomes Apply Preview and re-fetches
+    // Switch to Raw Sanitized, then change both cutoffs -> button becomes Apply Preview and re-fetches
     fireEvent.click(screen.getByRole("button", { name: "Raw Sanitized" }))
+    fireEvent.change(screen.getByLabelText("Test header cutoff"), {
+      target: { value: "  Read online  " },
+    })
     fireEvent.change(screen.getByLabelText("Test footer cutoff"), {
       target: { value: "  Unsubscribe here  " },
     })
@@ -267,14 +275,20 @@ describe("EntriesDialog", () => {
     await waitFor(() => {
       expect(mockedApi.previewExtractHtml).toHaveBeenLastCalledWith(
         mockEntries[0].body,
-        "Unsubscribe here"
+        {
+          stripBeforeText: "Read online",
+          stripAfterText: "Unsubscribe here",
+        }
       )
       expect(
         screen.getByTitle("Preview of Issue #42: AI Compilers").getAttribute("srcdoc")
-      ).toContain("<div>Raw with custom cutoff</div>")
+      ).toContain("<div>Raw with custom cutoffs</div>")
     })
 
-    // Clearing cutoff re-runs preview without strip_after_text argument
+    // Clearing both cutoffs re-runs preview without options argument
+    fireEvent.change(screen.getByLabelText("Test header cutoff"), {
+      target: { value: "" },
+    })
     fireEvent.change(screen.getByLabelText("Test footer cutoff"), {
       target: { value: "" },
     })

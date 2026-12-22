@@ -18,6 +18,10 @@ jest.mock("@/lib/api", () => ({
   discoverInboxSenders: jest.fn(),
   backfillNewsletter: jest.fn(),
   reprocessNewsletter: jest.fn(),
+  startAsyncBackfill: jest.fn(),
+  startAsyncReprocess: jest.fn(),
+  getNewsletterJob: jest.fn(),
+  searchEntries: jest.fn(),
 }))
 
 jest.mock("@/hooks/useAuth")
@@ -36,6 +40,25 @@ jest.mock("sonner", () => ({
 const mockedApi = api as jest.Mocked<typeof api>
 const mockedUseAuth = useAuth as jest.Mock
 const mockedToast = toast as jest.Mocked<typeof toast>
+
+function makeJobStatus(
+  overrides: Partial<api.NewsletterJobStatus> & Pick<api.NewsletterJobStatus, "kind" | "status">
+): api.NewsletterJobStatus {
+  return {
+    job_id: "job-1",
+    newsletter_id: "nl-1",
+    checked: 0,
+    updated: 0,
+    ingested: 0,
+    skipped_existing: 0,
+    folders_scanned: [],
+    current_folder: null,
+    error: null,
+    started_at: "2026-12-22T15:00:00Z",
+    finished_at: overrides.status === "running" ? null : "2026-12-22T15:00:05Z",
+    ...overrides,
+  }
+}
 
 const mockSettings: api.Settings = {
   id: 1,
@@ -166,21 +189,67 @@ describe("Dashboard Page", () => {
     })
   })
 
-  it("keeps edit dialog open after backfill and preserves mark_as_read, keep_in_folder, and v4 fields on pause/resume", async () => {
+  it("opens Search Entries dialog from Header and executes search", async () => {
+    mockedApi.searchEntries.mockResolvedValueOnce({
+      query: "digest",
+      total: 1,
+      limit: 20,
+      offset: 0,
+      results: [
+        {
+          id: "entry-1",
+          newsletter_id: "nl-1",
+          newsletter_name: "Weekly Digest",
+          subject: "Digest #10",
+          snippet: "...weekly digest summary...",
+          body: "<p>Full digest body</p>",
+          received_at: "2026-12-20T12:00:00Z",
+          url: null,
+        },
+      ],
+    })
+
+    render(<HomePage />)
+    await waitFor(() => {
+      expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole("button", { name: /Search Entries/i }))
+    const input = await screen.findByLabelText("Search entries")
+    fireEvent.change(input, { target: { value: "digest" } })
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/i }))
+
+    await waitFor(() => {
+      expect(mockedApi.searchEntries).toHaveBeenCalledWith("digest", {
+        newsletterId: undefined,
+        limit: 20,
+        offset: 0,
+      })
+      expect(screen.getByText("...weekly digest summary...")).toBeInTheDocument()
+    })
+  })
+
+  it("keeps edit dialog open after async backfill and preserves mark_as_read, keep_in_folder, and strip_before_text on pause/resume", async () => {
     const detailedNewsletter: api.Newsletter = {
       ...mockNewsletters[0],
       mark_as_read: false,
       keep_in_folder: true,
       icon_url: "https://example.com/favicon.ico",
+      strip_before_text: "View in browser",
       strip_after_text: "Forwarded this email?",
       subject_strip_prefix: "[Weekly]",
     }
     mockedApi.getNewsletters.mockResolvedValue([detailedNewsletter])
-    mockedApi.backfillNewsletter.mockResolvedValueOnce({
-      checked: 4,
-      ingested: 1,
-      skipped_existing: 3,
-    })
+    mockedApi.startAsyncBackfill.mockResolvedValueOnce(
+      makeJobStatus({
+        job_id: "bf-1",
+        kind: "backfill",
+        status: "completed",
+        checked: 4,
+        ingested: 1,
+        skipped_existing: 3,
+      })
+    )
     mockedApi.updateNewsletter.mockResolvedValueOnce({
       ...detailedNewsletter,
       is_active: false,
@@ -191,7 +260,7 @@ describe("Dashboard Page", () => {
       expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
     })
 
-    // Pause preserves mark_as_read, keep_in_folder, icon_url, strip_after_text, and subject_strip_prefix
+    // Pause preserves mark_as_read, keep_in_folder, icon_url, strip_before_text, strip_after_text, and subject_strip_prefix
     fireEvent.click(screen.getByRole("button", { name: /Pause Newsletter/i }))
     await waitFor(() => {
       expect(mockedApi.updateNewsletter).toHaveBeenCalledWith(
@@ -201,6 +270,7 @@ describe("Dashboard Page", () => {
           mark_as_read: false,
           keep_in_folder: true,
           icon_url: "https://example.com/favicon.ico",
+          strip_before_text: "View in browser",
           strip_after_text: "Forwarded this email?",
           subject_strip_prefix: "[Weekly]",
         })
@@ -215,53 +285,88 @@ describe("Dashboard Page", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
     await waitFor(() => {
-      expect(mockedApi.backfillNewsletter).toHaveBeenCalledTimes(1)
+      expect(mockedApi.startAsyncBackfill).toHaveBeenCalledTimes(1)
       expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(3)
     })
     expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
   })
 
-  it("reprocesses a newsletter from the card button and refreshes dashboard data", async () => {
-    mockedApi.reprocessNewsletter.mockResolvedValueOnce({
-      checked: 7,
-      updated: 4,
-      ingested: 1,
-      folders_scanned: ["INBOX", "Archive"],
-    })
-
-    render(<HomePage />)
-    await waitFor(() => {
-      expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
-    })
-
-    fireEvent.click(screen.getByRole("button", { name: /^Reprocess$/i }))
-
-    await waitFor(() => {
-      expect(mockedApi.reprocessNewsletter).toHaveBeenCalledWith("nl-1")
-      expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(2)
-    })
-
-    // Edit dialog reprocess keeps edit dialog open and refreshes data
-    mockedApi.reprocessNewsletter.mockResolvedValueOnce({
-      checked: 5,
-      updated: 2,
-      ingested: 0,
-      folders_scanned: ["INBOX"],
-    })
-    fireEvent.click(screen.getByRole("button", { name: /Edit Newsletter/i }))
-    await waitFor(() => {
-      expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
-    })
-
-    fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
-    await waitFor(() => {
-      expect(mockedApi.reprocessNewsletter).toHaveBeenLastCalledWith("nl-1", {
-        days: 30,
-        limit: 25,
+  it("reprocesses a newsletter from the card button via async job polling and refreshes dashboard data", async () => {
+    jest.useFakeTimers()
+    mockedApi.startAsyncReprocess.mockResolvedValueOnce(
+      makeJobStatus({
+        job_id: "card-rp-1",
+        kind: "reprocess",
+        status: "running",
+        current_folder: "INBOX",
+        checked: 2,
+        updated: 1,
       })
-      expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(3)
-    })
-    expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
+    )
+    mockedApi.getNewsletterJob.mockResolvedValueOnce(
+      makeJobStatus({
+        job_id: "card-rp-1",
+        kind: "reprocess",
+        status: "completed",
+        checked: 7,
+        updated: 4,
+        ingested: 1,
+        folders_scanned: ["INBOX", "Archive"],
+      })
+    )
+
+    try {
+      render(<HomePage />)
+      await waitFor(() => {
+        expect(screen.getByText("Weekly Digest")).toBeInTheDocument()
+      })
+
+      fireEvent.click(screen.getByRole("button", { name: /^Reprocess$/i }))
+
+      await waitFor(() => {
+        expect(mockedApi.startAsyncReprocess).toHaveBeenCalledWith("nl-1")
+        expect(screen.getByRole("button", { name: /Reprocessing\.\.\./i })).toBeDisabled()
+      })
+
+      jest.advanceTimersByTime(1500)
+
+      await waitFor(() => {
+        expect(mockedApi.getNewsletterJob).toHaveBeenCalledWith("card-rp-1")
+        expect(mockedToast.success).toHaveBeenCalledWith(
+          "Reprocessed Weekly Digest: 4 updated, 1 added (checked 7)."
+        )
+        expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(2)
+      })
+
+      // Edit dialog reprocess keeps edit dialog open and refreshes data
+      mockedApi.startAsyncReprocess.mockResolvedValueOnce(
+        makeJobStatus({
+          job_id: "dlg-rp-1",
+          kind: "reprocess",
+          status: "completed",
+          checked: 5,
+          updated: 2,
+          ingested: 0,
+          folders_scanned: ["INBOX"],
+        })
+      )
+      fireEvent.click(screen.getByRole("button", { name: /Edit Newsletter/i }))
+      await waitFor(() => {
+        expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
+      })
+
+      fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
+      await waitFor(() => {
+        expect(mockedApi.startAsyncReprocess).toHaveBeenLastCalledWith("nl-1", {
+          days: 30,
+          limit: 25,
+        })
+        expect(mockedApi.getNewsletters).toHaveBeenCalledTimes(3)
+      })
+      expect(screen.getByText("Edit Newsletter")).toBeInTheDocument()
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it("bulk pauses newsletters with summary toast and refreshes dashboard data once", async () => {

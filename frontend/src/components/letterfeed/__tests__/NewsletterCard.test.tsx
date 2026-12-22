@@ -306,4 +306,49 @@ describe("NewsletterCard", () => {
     )
     expect(screen.getByRole("checkbox", { name: "Select Tech Weekly" })).toBeChecked()
   })
+
+  it("renders Unsubscribe link for safe https and mailto URLs and ignores unsafe schemes", () => {
+    const { rerender } = render(
+      <NewsletterCard
+        newsletter={{
+          ...mockNewsletter,
+          unsubscribe_url: "https://techweekly.com/unsubscribe?id=1",
+        }}
+        onEdit={jest.fn()}
+      />
+    )
+    const httpsLink = screen.getByRole("link", { name: /Unsubscribe from Tech Weekly/i })
+    expect(httpsLink).toHaveAttribute("href", "https://techweekly.com/unsubscribe?id=1")
+    expect(httpsLink).toHaveAttribute("target", "_blank")
+    expect(httpsLink).toHaveAttribute("rel", "noopener noreferrer")
+
+    rerender(
+      <NewsletterCard
+        newsletter={{
+          ...mockNewsletter,
+          unsubscribe_url: "mailto:unsub@techweekly.com?subject=unsubscribe",
+        }}
+        onEdit={jest.fn()}
+      />
+    )
+    const mailtoLink = screen.getByRole("link", { name: /Unsubscribe from Tech Weekly/i })
+    expect(mailtoLink).toHaveAttribute(
+      "href",
+      "mailto:unsub@techweekly.com?subject=unsubscribe"
+    )
+    expect(mailtoLink).not.toHaveAttribute("target")
+
+    rerender(
+      <NewsletterCard
+        newsletter={{
+          ...mockNewsletter,
+          unsubscribe_url: "javascript:alert(1)",
+        }}
+        onEdit={jest.fn()}
+      />
+    )
+    expect(
+      screen.queryByRole("link", { name: /Unsubscribe from Tech Weekly/i })
+    ).not.toBeInTheDocument()
+  })
 })

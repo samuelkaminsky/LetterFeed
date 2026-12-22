@@ -8,6 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import {
   Rss,
   Mail,
+  MailX,
   ExternalLink,
   Edit,
   Copy,
@@ -20,6 +21,7 @@ import {
 } from "lucide-react"
 import { Newsletter, getFeedUrl, type FeedFormat } from "@/lib/api"
 import { formatDateTime, isNewsletterStale, isValidHttpUrl, normalizeTags } from "@/lib/utils"
+import { isSafeUnsubscribeUrl } from "./newsletter-dialog/types"
 import { toast } from "sonner"
 import { toAbsoluteUrl, useOrigin } from "@/hooks/useOrigin"
 
@@ -65,6 +67,12 @@ export function NewsletterCard({
     iconUrl && isValidHttpUrl(iconUrl) && failedIconUrl !== iconUrl
   )
   const isStale = isNewsletterStale(newsletter)
+  const unsubscribeUrl = isSafeUnsubscribeUrl(newsletter.unsubscribe_url)
+    ? newsletter.unsubscribe_url.trim()
+    : null
+  const isMailtoUnsubscribe = Boolean(
+    unsubscribeUrl && unsubscribeUrl.toLowerCase().startsWith("mailto:")
+  )
 
   const handleCopy = async () => {
     try {
@@ -244,8 +252,22 @@ export function NewsletterCard({
           </div>
         </div>
 
-        {(onReprocess || onViewEntries) && (
-          <div className="mt-auto pt-1 flex flex-wrap justify-end gap-2">
+        {(onReprocess || onViewEntries || unsubscribeUrl) && (
+          <div className="mt-auto pt-1 flex flex-wrap items-center justify-end gap-2">
+            {unsubscribeUrl && (
+              <a
+                href={unsubscribeUrl}
+                {...(isMailtoUnsubscribe
+                  ? {}
+                  : { target: "_blank", rel: "noopener noreferrer" })}
+                aria-label={`Unsubscribe from ${newsletter.name}`}
+                title="Unsubscribe from this newsletter"
+                className="mr-auto inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
+              >
+                <MailX className="w-3.5 h-3.5" />
+                <span>Unsubscribe</span>
+              </a>
+            )}
             {onReprocess && (
               <Button
                 variant="outline"
