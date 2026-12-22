@@ -8,14 +8,16 @@ import { useAuth } from "@/hooks/useAuth"
 import {
   deleteNewsletter,
   getNewsletters,
+  getNewsletterJob,
   getSettings,
   getImapFolders,
   getSyncStatus,
-  reprocessNewsletter,
+  startAsyncReprocess,
   updateNewsletter,
   type DiscoveredSender,
   type Newsletter,
   type NewsletterCreate,
+  type NewsletterJobStatus,
   type NewsletterUpdate,
   type Settings as AppSettings,
   type SyncStatus,
@@ -31,6 +33,11 @@ import { NewsletterDialog } from "@/components/letterfeed/NewsletterDialog"
 import { SettingsDialog } from "@/components/letterfeed/SettingsDialog"
 import { EntriesDialog } from "@/components/letterfeed/EntriesDialog"
 import { DiscoverDialog } from "@/components/letterfeed/DiscoverDialog"
+import { EntrySearchDialog } from "@/components/letterfeed/EntrySearchDialog"
+
+const REPROCESS_POLL_INTERVAL_MS = 1500
+const MAX_REPROCESS_POLL_ATTEMPTS = 400
+const MAX_CONSECUTIVE_POLL_ERRORS = 3
 
 function toNewsletterUpdatePayload(newsletter: Newsletter, isActive: boolean): NewsletterUpdate {
   return {
@@ -47,6 +54,7 @@ function toNewsletterUpdatePayload(newsletter: Newsletter, isActive: boolean): N
     subject_filter: newsletter.subject_filter ?? null,
     list_id_filter: newsletter.list_id_filter ?? null,
     icon_url: newsletter.icon_url ?? null,
+    strip_before_text: newsletter.strip_before_text ?? null,
     strip_after_text: newsletter.strip_after_text ?? null,
     subject_strip_prefix: newsletter.subject_strip_prefix ?? null,
   }
@@ -83,6 +91,7 @@ function LetterFeedApp() {
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false)
   const [addInitialValues, setAddInitialValues] = useState<Partial<NewsletterCreate> | null>(null)
   const [isDiscoverOpen, setIsDiscoverOpen] = useState(false)
+  const [isSearchOpen, setIsSearchOpen] = useState(false)
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [editingNewsletter, setEditingNewsletter] = useState<Newsletter | null>(null)
   const [entriesNewsletter, setEntriesNewsletter] = useState<Newsletter | null>(null)
@@ -90,6 +99,8 @@ function LetterFeedApp() {
 
   const foldersLoadedRef = useRef(false)
   const foldersInFlightRef = useRef<Promise<void> | null>(null)
+  const reprocessPollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const isMountedRef = useRef(true)
 
   const fetchData = () =>
     loadDashboardData()
@@ -131,6 +142,7 @@ function LetterFeedApp() {
   }
 
   useEffect(() => {
+    isMountedRef.current = true
     let active = true
     loadDashboardData()
       .then((data) => {
@@ -149,6 +161,11 @@ function LetterFeedApp() {
       })
     return () => {
       active = false
+      isMountedRef.current = false
+      if (reprocessPollTimeoutRef.current !== null) {
+        clearTimeout(reprocessPollTimeoutRef.current)
+        reprocessPollTimeoutRef.current = null
+      }
     }
   }, [])
 
@@ -276,22 +293,93 @@ function LetterFeedApp() {
     await fetchData()
   }
 
+  const clearReprocessPollTimer = () => {
+    if (reprocessPollTimeoutRef.current !== null) {
+      clearTimeout(reprocessPollTimeoutRef.current)
+      reprocessPollTimeoutRef.current = null
+    }
+  }
+
+  const finishReprocessJob = (newsletter: Newsletter, job: NewsletterJobStatus) => {
+    if (!isMountedRef.current) return
+    clearReprocessPollTimer()
+    setReprocessingNewsletterId(null)
+    if (job.status === "failed") {
+      toast.error(job.error || "Failed to reprocess feed.")
+      return
+    }
+    toast.success(
+      `Reprocessed ${newsletter.name}: ${job.updated} updated, ${job.ingested} added (checked ${job.checked}).`
+    )
+    void fetchData()
+  }
+
+  const pollReprocessJob = (
+    newsletter: Newsletter,
+    jobId: string,
+    attemptsRemaining: number,
+    consecutiveErrors: number
+  ) => {
+    reprocessPollTimeoutRef.current = setTimeout(async () => {
+      reprocessPollTimeoutRef.current = null
+      if (!isMountedRef.current) return
+
+      try {
+        const latest = await getNewsletterJob(jobId)
+        if (!isMountedRef.current) return
+
+        if (latest.status !== "running") {
+          finishReprocessJob(newsletter, latest)
+          return
+        }
+
+        if (attemptsRemaining <= 1) {
+          setReprocessingNewsletterId(null)
+          toast.success(`Reprocessing ${newsletter.name} is still running in the background.`)
+          void fetchData()
+          return
+        }
+
+        pollReprocessJob(newsletter, jobId, attemptsRemaining - 1, 0)
+      } catch (error) {
+        if (!isMountedRef.current) return
+        const nextErrors = consecutiveErrors + 1
+        if (isToastedError(error) || nextErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          setReprocessingNewsletterId(null)
+          if (!isToastedError(error)) {
+            toast.error(
+              error instanceof Error ? error.message : "Failed to reprocess feed."
+            )
+          }
+          return
+        }
+        pollReprocessJob(newsletter, jobId, attemptsRemaining - 1, nextErrors)
+      }
+    }, REPROCESS_POLL_INTERVAL_MS)
+  }
+
   const handleReprocessNewsletter = async (newsletter: Newsletter) => {
     if (reprocessingNewsletterId !== null) return
+    clearReprocessPollTimer()
     setReprocessingNewsletterId(newsletter.id)
     try {
-      const result = await reprocessNewsletter(newsletter.id)
-      toast.success(
-        `Reprocessed ${newsletter.name}: ${result.updated} updated, ${result.ingested} added (checked ${result.checked}).`
-      )
-      void fetchData()
+      const job = await startAsyncReprocess(newsletter.id)
+      if (!isMountedRef.current) return
+
+      if (job.status !== "running") {
+        finishReprocessJob(newsletter, job)
+        return
+      }
+
+      pollReprocessJob(newsletter, job.job_id, MAX_REPROCESS_POLL_ATTEMPTS, 0)
     } catch (error) {
       console.error("Failed to reprocess newsletter feed:", error)
       if (!isToastedError(error)) {
         toast.error(error instanceof Error ? error.message : "Failed to reprocess feed.")
       }
-    } finally {
-      setReprocessingNewsletterId(null)
+      if (isMountedRef.current) {
+        setReprocessingNewsletterId(null)
+      }
     }
   }
 
@@ -305,6 +393,7 @@ function LetterFeedApp() {
         <Header
           onOpenAddNewsletter={openAddDialog}
           onOpenDiscover={openDiscoverDialog}
+          onOpenSearch={() => setIsSearchOpen(true)}
           onOpenSettings={openSettingsDialog}
           onProcessSuccess={fetchData}
           onSyncStatusChange={setSyncStatus}
@@ -367,6 +456,12 @@ function LetterFeedApp() {
           defaultFolder={settings?.search_folder}
           onOpenChange={setIsDiscoverOpen}
           onAddCandidate={handleAddDiscoveredCandidate}
+        />
+
+        <EntrySearchDialog
+          isOpen={isSearchOpen}
+          onOpenChange={setIsSearchOpen}
+          newsletters={newsletters}
         />
 
         <EntriesDialog

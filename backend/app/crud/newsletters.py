@@ -234,6 +234,7 @@ def create_newsletter(db: Session, newsletter: NewsletterCreate) -> Newsletter |
             mark_as_read=newsletter.mark_as_read,
             keep_in_folder=newsletter.keep_in_folder,
             icon_url=newsletter.icon_url,
+            strip_before_text=newsletter.strip_before_text,
             strip_after_text=newsletter.strip_after_text,
             subject_strip_prefix=newsletter.subject_strip_prefix,
         )
@@ -354,8 +355,10 @@ def rotate_newsletter_id(db: Session, newsletter_id: str) -> Newsletter | None:
         "mark_as_read": old_nl.mark_as_read,
         "keep_in_folder": old_nl.keep_in_folder,
         "icon_url": old_nl.icon_url,
+        "strip_before_text": old_nl.strip_before_text,
         "strip_after_text": old_nl.strip_after_text,
         "subject_strip_prefix": old_nl.subject_strip_prefix,
+        "unsubscribe_url": old_nl.unsubscribe_url,
     }
     # Detach before bulk-repointing children so ORM cascade never deletes moved rows.
     db.expunge(old_nl)

@@ -15,9 +15,10 @@ from app.core.scheduler import scheduler, start_scheduler_with_interval
 from app.core.security import CSRFProtectionMiddleware, SecurityHeadersMiddleware
 from app.core.sync_status import init_sync_status_from_db
 from app.crud.entries import init_metadata_version_from_db
+from app.crud.search import init_entries_fts
 from app.crud.settings import create_initial_settings
 from app.models.sync_runs import SyncRun  # noqa: F401
-from app.routers import auth, feeds, health, imap, newsletters
+from app.routers import auth, feeds, health, imap, newsletters, search
 
 
 def _safe_database_url(database_url: str) -> str:
@@ -51,6 +52,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
 
     Base.metadata.create_all(bind=engine)
+    init_entries_fts(engine)
 
     with SessionLocal() as db:
         create_initial_settings(db)
@@ -91,4 +93,5 @@ app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(imap.router, dependencies=[Depends(protected_route)])
 app.include_router(newsletters.router, dependencies=[Depends(protected_route)])
+app.include_router(search.router, dependencies=[Depends(protected_route)])
 app.include_router(feeds.router)

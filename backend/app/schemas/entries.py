@@ -58,3 +58,40 @@ class Entry(EntryBase):
             else value.astimezone(datetime.UTC)
         )
         return utc_dt.isoformat()
+
+
+class EntrySearchResult(BaseModel):
+    """Schema for a single full-text search entry result."""
+
+    id: str
+    newsletter_id: str
+    newsletter_name: str
+    subject: str
+    body: str
+    snippet: str
+    received_at: datetime.datetime | None = None
+    url: str | None = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_serializer("received_at", when_used="json")
+    def serialize_received_at(self, value: datetime.datetime | None) -> str | None:
+        """Serialize received_at as a UTC ISO-8601 string in JSON output."""
+        if value is None:
+            return None
+        utc_dt = (
+            value.replace(tzinfo=datetime.UTC)
+            if value.tzinfo is None
+            else value.astimezone(datetime.UTC)
+        )
+        return utc_dt.isoformat()
+
+
+class EntrySearchResponse(BaseModel):
+    """Paginated response schema for full-text entry search."""
+
+    query: str
+    total: int
+    limit: int
+    offset: int
+    results: list[EntrySearchResult]

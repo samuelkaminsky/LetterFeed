@@ -1,6 +1,7 @@
 import base64
 import binascii
 import html
+import ipaddress
 import re
 from collections.abc import Mapping
 from email.message import Message
@@ -149,6 +150,55 @@ _TRACKING_PARAM_NAMES = frozenset(
         "s_cid",
     }
 )
+_REDIRECT_PARAM_NAMES = frozenset(
+    {
+        "url",
+        "u",
+        "target",
+        "redirect",
+        "dest",
+        "destination",
+        "redir",
+        "r",
+        "link",
+    }
+)
+_REDIRECT_HOST_PREFIXES = (
+    "click.",
+    "clicks.",
+    "link.",
+    "links.",
+    "track.",
+    "email.",
+    "url.",
+    "go.",
+    "mandrillapp.",
+    "mailchimp.",
+    "sendgrid.",
+    "awstrack.",
+    "urldefense.",
+)
+_REDIRECT_EXACT_HOSTS = frozenset(
+    {
+        "safelinks.protection.outlook.com",
+        "awstrack.me",
+        "mandrillapp.com",
+        "sendgrid.net",
+    }
+)
+_REDIRECT_HOST_SUFFIXES = (
+    ".safelinks.protection.outlook.com",
+    ".awstrack.me",
+    ".mandrillapp.com",
+    ".sendgrid.net",
+)
+_REDIRECT_PATH_RE = re.compile(
+    r"(?:^|/)(?:clicks?|redirects?|track(?:ing|er)?|links?|out|go|l|r|c)"
+    r"(?:/|[-_](?:click|redirect|link|out|url)|\.[a-z0-9]+|$)",
+    re.IGNORECASE,
+)
+_DOUBLE_ENCODED_HTTP_PREFIX_RE = re.compile(r"^https?%3a%2f%2f", re.IGNORECASE)
+_MAX_REDIRECT_UNWRAP_DEPTH = 3
 _CANONICAL_HEADER_NAMES = ("archived-at", "list-archive")
 _CANONICAL_LINK_PHRASES = frozenset(
     {
@@ -195,21 +245,121 @@ def _is_tracking_param(key: str) -> bool:
     return lowered.startswith("utm_") or lowered in _TRACKING_PARAM_NAMES
 
 
-def clean_tracking_params(url: str) -> str:
-    """Remove known tracking query parameters from HTTP and HTTPS URLs."""
+def _is_redirect_tracker_url(hostname: str, path: str) -> bool:
+    """Return True when a URL's host or path matches known click-tracker patterns."""
+    lowered_host = hostname.lower().rstrip(".")
+    if (
+        lowered_host.startswith(_REDIRECT_HOST_PREFIXES)
+        or lowered_host in _REDIRECT_EXACT_HOSTS
+        or lowered_host.endswith(_REDIRECT_HOST_SUFFIXES)
+    ):
+        return True
+    return _REDIRECT_PATH_RE.search(path) is not None
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    """Return True when a hostname is syntactically loopback or unspecified."""
+    normalized = hostname.lower().rstrip(".")
+    if normalized == "localhost" or normalized.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    if ip.is_loopback or ip.is_unspecified:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback or ip.ipv4_mapped.is_unspecified
+    return False
+
+
+def _validate_unwrapped_url(raw_candidate: str) -> str | None:
+    """Validate an extracted redirect target as a bounded, non-loopback HTTP(S) URL."""
+    candidate = raw_candidate.strip()
+    if not candidate:
+        return None
+    if _DOUBLE_ENCODED_HTTP_PREFIX_RE.match(candidate):
+        candidate = unquote(candidate).strip()
+    if len(candidate) > _MAX_CANONICAL_URL_LENGTH:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in candidate):
+        return None
+    try:
+        parts = urlsplit(candidate)
+        _ = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in {"http", "https"}:
+        return None
+    if not parts.netloc or not parts.hostname:
+        return None
+    if _is_loopback_host(parts.hostname):
+        return None
+    return candidate
+
+
+def unwrap_redirect_url(url: str) -> str:
+    """Unwrap common click-tracker redirect query parameters without network requests.
+
+    Follows up to three nested redirect hops when the outer URL uses HTTP(S),
+    matches a known click-tracker host or path pattern, and carries a safe,
+    non-loopback HTTP(S) target URL in a recognized redirect parameter.
+    """
     if not url:
         return url
-    stripped = url.strip()
+
+    current = url.strip()
+    unwrapped_any = False
+    seen = {current}
+
+    for _ in range(_MAX_REDIRECT_UNWRAP_DEPTH):
+        try:
+            parts = urlsplit(current)
+        except ValueError:
+            break
+        if (
+            parts.scheme.lower() not in {"http", "https"}
+            or not parts.hostname
+            or not parts.query
+        ):
+            break
+        if not _is_redirect_tracker_url(parts.hostname, parts.path):
+            break
+
+        next_url: str | None = None
+        for key, value in parse_qsl(parts.query, keep_blank_values=False):
+            if key.lower() not in _REDIRECT_PARAM_NAMES:
+                continue
+            validated = _validate_unwrapped_url(value)
+            if validated is not None:
+                next_url = validated
+                break
+
+        if next_url is None or next_url in seen:
+            break
+        seen.add(next_url)
+        current = next_url
+        unwrapped_any = True
+
+    return current if unwrapped_any else url
+
+
+def clean_tracking_params(url: str) -> str:
+    """Unwrap click-tracker redirects and remove tracking query parameters from HTTP(S) URLs."""
+    if not url:
+        return url
+    unwrapped = unwrap_redirect_url(url)
+    stripped = unwrapped.strip()
     try:
         parts = urlsplit(stripped)
     except ValueError:
-        return url
+        return unwrapped
     if parts.scheme.lower() not in {"http", "https"} or not parts.query:
-        return url
+        return unwrapped
     pairs = parse_qsl(parts.query, keep_blank_values=True)
     kept = [(key, value) for key, value in pairs if not _is_tracking_param(key)]
     if len(kept) == len(pairs):
-        return url
+        return unwrapped
     return urlunsplit(
         (parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment)
     )
@@ -289,6 +439,108 @@ def extract_canonical_url(
         if validated is not None:
             return validated
     return None
+
+
+def _extract_list_unsubscribe_candidates(raw_value: str) -> list[str]:
+    """Extract URL candidates from an RFC 2369 List-Unsubscribe header value."""
+    bracketed = _ANGLE_BRACKET_URL_RE.findall(raw_value)
+    if bracketed:
+        return [item.strip() for item in bracketed if item.strip()]
+    return [
+        item.strip().strip("<>").strip()
+        for item in raw_value.split(",")
+        if item.strip().strip("<>").strip()
+    ]
+
+
+def _validate_unsubscribe_candidate(raw_candidate: str) -> tuple[int, str] | None:
+    """Validate a List-Unsubscribe candidate and return ``(priority, url)``.
+
+    Priority order: ``0`` for ``https://``, ``1`` for ``http://``, ``2`` for ``mailto:``.
+    """
+    candidate = raw_candidate.strip()
+    if not candidate or any(ch.isspace() or ord(ch) < 0x20 for ch in candidate):
+        return None
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return None
+
+    scheme = parts.scheme.lower()
+    if scheme in {"https", "http"}:
+        cleaned = clean_tracking_params(candidate)
+        if len(cleaned) > _MAX_CANONICAL_URL_LENGTH:
+            return None
+        try:
+            cleaned_parts = urlsplit(cleaned)
+            _ = cleaned_parts.port
+        except ValueError:
+            return None
+        cleaned_scheme = cleaned_parts.scheme.lower()
+        if (
+            cleaned_scheme not in {"https", "http"}
+            or not cleaned_parts.netloc
+            or not cleaned_parts.hostname
+        ):
+            return None
+        priority = 0 if cleaned_scheme == "https" else 1
+        return (priority, cleaned)
+
+    if scheme == "mailto":
+        if len(candidate) > _MAX_CANONICAL_URL_LENGTH:
+            return None
+        raw_addresses = [addr.strip() for addr in parts.path.split(",") if addr.strip()]
+        if not raw_addresses:
+            return None
+        for addr in raw_addresses:
+            decoded_addr = unquote(addr)
+            local, sep, domain = decoded_addr.partition("@")
+            if not (sep and local and domain) or any(
+                ch.isspace() for ch in decoded_addr
+            ):
+                return None
+        return (2, candidate)
+
+    return None
+
+
+def extract_unsubscribe_url(
+    headers: Mapping[str, str] | Message | None,
+) -> str | None:
+    """Extract the best unsubscribe URL from an RFC 2369 List-Unsubscribe header.
+
+    Prefers valid ``https://`` over ``http://`` over ``mailto:`` entries, cleans
+    tracking parameters on HTTP(S) URLs, enforces a 2048-character length cap,
+    and rejects unsafe or malformed schemes.
+
+    Args:
+        headers: Email headers mapping or ``email.message.Message`` instance.
+
+    Returns:
+        The highest-priority valid unsubscribe URL, or ``None`` if unavailable.
+    """
+    if headers is None:
+        return None
+
+    best_priority: int | None = None
+    best_url: str | None = None
+
+    for key, value in headers.items():
+        if key.lower() != "list-unsubscribe" or value is None:
+            continue
+        raw_value = value if isinstance(value, str) else str(value)
+        for candidate in _extract_list_unsubscribe_candidates(raw_value):
+            validated = _validate_unsubscribe_candidate(candidate)
+            if validated is None:
+                continue
+            priority, normalized = validated
+            if best_priority is None or priority < best_priority:
+                best_priority = priority
+                best_url = normalized
+                if best_priority == 0:
+                    return best_url
+
+    return best_url
 
 
 def _parse_dimension_px(value: object) -> float | None:
@@ -598,6 +850,78 @@ def _is_effectively_empty_tag(tag: Tag) -> bool:
     return tag.find("img") is None
 
 
+def _find_first_marker_match(
+    soup: BeautifulSoup, needle: str
+) -> tuple[NavigableString, int] | None:
+    """Find the first case-insensitive match for needle in non-script/style text nodes."""
+    marker_re = re.compile(re.escape(needle), re.IGNORECASE)
+    for node in soup.find_all(string=True):
+        if type(node) is not NavigableString or _is_inside_skipped_marker_tag(node):
+            continue
+        match = marker_re.search(str(node))
+        if match is not None:
+            return node, match.start()
+    return None
+
+
+def strip_before_marker(raw_html: str, marker: str | None) -> str:
+    """Strip HTML content strictly before the first case-insensitive occurrence of a marker.
+
+    Keeps the matched marker text and all subsequent content while removing
+    preceding text in the matched node, preceding siblings, preceding siblings
+    of ancestor containers, and any ancestor containers left empty. Text nodes
+    inside ``<script>`` and ``<style>`` elements are ignored when searching.
+
+    Args:
+        raw_html: Input HTML string.
+        marker: Case-insensitive marker text marking where kept content begins.
+
+    Returns:
+        HTML starting from the matched marker, or ``raw_html`` unchanged if
+        ``marker`` is empty or not found.
+    """
+    if not raw_html or marker is None:
+        return raw_html
+    needle = marker.strip()
+    if not needle:
+        return raw_html
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    found = _find_first_marker_match(soup, needle)
+    if found is None:
+        return raw_html
+    matched_node, match_index = found
+
+    ancestors: list[Tag] = []
+    current = matched_node.parent
+    while isinstance(current, Tag) and current is not soup:
+        ancestors.append(current)
+        current = current.parent
+
+    for sibling in list(matched_node.previous_siblings):
+        if isinstance(sibling, Tag):
+            sibling.decompose()
+        else:
+            sibling.extract()
+
+    suffix_text = str(matched_node)[match_index:].lstrip()
+    if suffix_text:
+        matched_node.replace_with(NavigableString(suffix_text))
+    else:
+        matched_node.extract()
+
+    for ancestor in ancestors:
+        for sibling in list(ancestor.previous_siblings):
+            if isinstance(sibling, Tag):
+                sibling.decompose()
+            else:
+                sibling.extract()
+        if _is_effectively_empty_tag(ancestor):
+            ancestor.decompose()
+
+    return str(soup)
+
+
 def strip_after_marker(raw_html: str, marker: str | None) -> str:
     """Truncate HTML content at the first case-insensitive occurrence of a footer marker."""
     if not raw_html or marker is None:
@@ -606,22 +930,11 @@ def strip_after_marker(raw_html: str, marker: str | None) -> str:
     if not needle:
         return raw_html
 
-    marker_re = re.compile(re.escape(needle), re.IGNORECASE)
     soup = BeautifulSoup(raw_html, "html.parser")
-    matched_node: NavigableString | None = None
-    match_index = -1
-
-    for node in soup.find_all(string=True):
-        if type(node) is not NavigableString or _is_inside_skipped_marker_tag(node):
-            continue
-        match = marker_re.search(str(node))
-        if match is not None:
-            matched_node = node
-            match_index = match.start()
-            break
-
-    if matched_node is None:
+    found = _find_first_marker_match(soup, needle)
+    if found is None:
         return raw_html
+    matched_node, match_index = found
 
     ancestors: list[Tag] = []
     current = matched_node.parent

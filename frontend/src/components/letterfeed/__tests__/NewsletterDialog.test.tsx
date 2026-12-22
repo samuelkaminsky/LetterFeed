@@ -15,6 +15,9 @@ jest.mock("@/lib/api", () => ({
   rotateNewsletterId: jest.fn(),
   backfillNewsletter: jest.fn(),
   reprocessNewsletter: jest.fn(),
+  startAsyncBackfill: jest.fn(),
+  startAsyncReprocess: jest.fn(),
+  getNewsletterJob: jest.fn(),
 }))
 
 jest.mock("sonner", () => ({
@@ -28,6 +31,25 @@ const mockedApi = api as jest.Mocked<typeof api>
 const mockedToast = toast as jest.Mocked<typeof toast>
 
 const SENDER_PLACEHOLDER = /newsletter@example\.com or \*@example\.com/i
+
+function makeJobStatus(
+  overrides: Partial<api.NewsletterJobStatus> & Pick<api.NewsletterJobStatus, "kind" | "status">
+): api.NewsletterJobStatus {
+  return {
+    job_id: "job-1",
+    newsletter_id: "1",
+    checked: 0,
+    updated: 0,
+    ingested: 0,
+    skipped_existing: 0,
+    folders_scanned: [],
+    current_folder: null,
+    error: null,
+    started_at: "2026-12-22T15:00:00Z",
+    finished_at: overrides.status === "running" ? null : "2026-12-22T15:00:05Z",
+    ...overrides,
+  }
+}
 
 const mockNewsletter: Newsletter = {
   id: "1",
@@ -98,6 +120,7 @@ describe("NewsletterDialog", () => {
           subject_filter: "Digest",
           list_id_filter: "list.example.com",
           icon_url: null,
+          strip_before_text: null,
           strip_after_text: null,
           subject_strip_prefix: null,
         })
@@ -287,6 +310,7 @@ describe("NewsletterDialog", () => {
           subject_filter: "Weekly",
           list_id_filter: "news.example.com",
           icon_url: null,
+          strip_before_text: null,
           strip_after_text: null,
           subject_strip_prefix: null,
         })
@@ -371,52 +395,76 @@ describe("NewsletterDialog", () => {
       })
     })
 
-    it("backfills recent emails, disables actions while in flight, and summarizes counts", async () => {
-      let resolveBackfill!: (value: api.BackfillResponse) => void
-      mockedApi.backfillNewsletter.mockImplementationOnce(
-        () =>
-          new Promise<api.BackfillResponse>((resolve) => {
-            resolveBackfill = resolve
-          })
-      )
-
-      render(
-        <NewsletterDialog
-          newsletter={mockNewsletter}
-          isOpen={true}
-          folderOptions={["INBOX", "Archive"]}
-          onOpenChange={handleOpenChange}
-          onSuccess={handleSuccess}
-        />
-      )
-
-      const daysInput = screen.getByLabelText("Days")
-      const limitInput = screen.getByLabelText("Max Emails")
-      expect(daysInput).toHaveValue(7)
-      expect(limitInput).toHaveValue(10)
-
-      fireEvent.change(daysInput, { target: { value: "14" } })
-      fireEvent.change(limitInput, { target: { value: "25" } })
-      fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
-
-      expect(screen.getByRole("button", { name: /Backfilling/i })).toBeDisabled()
-      expect(screen.getByRole("button", { name: /Save Changes/i })).toBeDisabled()
-      expect(screen.getByRole("button", { name: /Cancel/i })).toBeDisabled()
-      expect(screen.getByRole("button", { name: /Delete Newsletter/i })).toBeDisabled()
-
-      resolveBackfill({ checked: 12, ingested: 3, skipped_existing: 9 })
-
-      await waitFor(() => {
-        expect(mockedApi.backfillNewsletter).toHaveBeenCalledWith("1", {
-          days: 14,
-          limit: 25,
+    it("backfills recent emails via async job polling, shows live progress, disables actions while in flight, and summarizes counts", async () => {
+      jest.useFakeTimers()
+      mockedApi.startAsyncBackfill.mockResolvedValueOnce(
+        makeJobStatus({
+          job_id: "bf-1",
+          kind: "backfill",
+          status: "running",
+          current_folder: "INBOX",
+          checked: 4,
+          ingested: 1,
         })
-        expect(mockedToast.success).toHaveBeenCalledWith(
-          "Backfill complete: checked 12, ingested 3, skipped 9 existing."
+      )
+      mockedApi.getNewsletterJob.mockResolvedValueOnce(
+        makeJobStatus({
+          job_id: "bf-1",
+          kind: "backfill",
+          status: "completed",
+          checked: 12,
+          ingested: 3,
+          skipped_existing: 9,
+        })
+      )
+
+      try {
+        render(
+          <NewsletterDialog
+            newsletter={mockNewsletter}
+            isOpen={true}
+            folderOptions={["INBOX", "Archive"]}
+            onOpenChange={handleOpenChange}
+            onSuccess={handleSuccess}
+          />
         )
-        expect(handleSuccess).toHaveBeenCalledTimes(1)
-        expect(handleOpenChange).not.toHaveBeenCalled()
-      })
+
+        const daysInput = screen.getByLabelText("Days")
+        const limitInput = screen.getByLabelText("Max Emails")
+        expect(daysInput).toHaveValue(7)
+        expect(limitInput).toHaveValue(10)
+
+        fireEvent.change(daysInput, { target: { value: "14" } })
+        fireEvent.change(limitInput, { target: { value: "25" } })
+        fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
+
+        await waitFor(() => {
+          expect(screen.getByRole("status")).toHaveTextContent(
+            "Scanning INBOX… 4 checked, 1 ingested"
+          )
+        })
+        expect(screen.getByRole("button", { name: /Backfilling/i })).toBeDisabled()
+        expect(screen.getByRole("button", { name: /Save Changes/i })).toBeDisabled()
+        expect(screen.getByRole("button", { name: /Cancel/i })).toBeDisabled()
+        expect(screen.getByRole("button", { name: /Delete Newsletter/i })).toBeDisabled()
+
+        jest.advanceTimersByTime(1500)
+
+        await waitFor(() => {
+          expect(mockedApi.startAsyncBackfill).toHaveBeenCalledWith("1", {
+            days: 14,
+            limit: 25,
+          })
+          expect(mockedApi.getNewsletterJob).toHaveBeenCalledWith("bf-1")
+          expect(mockedToast.success).toHaveBeenCalledWith(
+            "Backfill complete: checked 12, ingested 3, skipped 9 existing."
+          )
+          expect(handleSuccess).toHaveBeenCalledTimes(1)
+          expect(handleOpenChange).not.toHaveBeenCalled()
+        })
+      } finally {
+        jest.useRealTimers()
+      }
     })
 
     it("validates backfill days and max emails bounds before calling API", async () => {
@@ -432,13 +480,13 @@ describe("NewsletterDialog", () => {
 
       fireEvent.change(screen.getByLabelText("Days"), { target: { value: "91" } })
       fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
-      expect(mockedApi.backfillNewsletter).not.toHaveBeenCalled()
+      expect(mockedApi.startAsyncBackfill).not.toHaveBeenCalled()
       expect(mockedToast.error).toHaveBeenCalledWith("Days must be a whole number between 1 and 90.")
 
       fireEvent.change(screen.getByLabelText("Days"), { target: { value: "7" } })
       fireEvent.change(screen.getByLabelText("Max Emails"), { target: { value: "0" } })
       fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
-      expect(mockedApi.backfillNewsletter).not.toHaveBeenCalled()
+      expect(mockedApi.startAsyncBackfill).not.toHaveBeenCalled()
       expect(mockedToast.error).toHaveBeenCalledWith("Max emails must be a whole number between 1 and 50.")
     })
 
@@ -496,11 +544,16 @@ describe("NewsletterDialog", () => {
 
     it("calls onBackfillSuccess instead of onSuccess when provided", async () => {
       const handleBackfillSuccess = jest.fn()
-      mockedApi.backfillNewsletter.mockResolvedValueOnce({
-        checked: 3,
-        ingested: 2,
-        skipped_existing: 1,
-      })
+      mockedApi.startAsyncBackfill.mockResolvedValueOnce(
+        makeJobStatus({
+          job_id: "bf-fast",
+          kind: "backfill",
+          status: "completed",
+          checked: 3,
+          ingested: 2,
+          skipped_existing: 1,
+        })
+      )
 
       render(
         <NewsletterDialog
@@ -526,59 +579,156 @@ describe("NewsletterDialog", () => {
       })
     })
 
-    it("reprocesses feed from IMAP, disables actions while in flight, and keeps dialog open", async () => {
-      let resolveReprocess!: (value: api.ReprocessResponse) => void
+    it("reprocesses feed from IMAP via async job polling, shows live progress, and keeps dialog open", async () => {
+      jest.useFakeTimers()
       const handleReprocessSuccess = jest.fn()
-      mockedApi.reprocessNewsletter.mockImplementationOnce(
-        () =>
-          new Promise<api.ReprocessResponse>((resolve) => {
-            resolveReprocess = resolve
-          })
-      )
-
-      render(
-        <NewsletterDialog
-          newsletter={mockNewsletter}
-          isOpen={true}
-          folderOptions={["INBOX", "Archive"]}
-          onOpenChange={handleOpenChange}
-          onSuccess={handleSuccess}
-          onReprocessSuccess={handleReprocessSuccess}
-        />
-      )
-
-      const daysInput = screen.getByLabelText("Reprocess Days")
-      const limitInput = screen.getByLabelText("Reprocess Max Emails")
-      expect(daysInput).toHaveValue(30)
-      expect(limitInput).toHaveValue(25)
-
-      fireEvent.change(daysInput, { target: { value: "45" } })
-      fireEvent.change(limitInput, { target: { value: "60" } })
-      fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
-
-      expect(screen.getByRole("button", { name: /Reprocessing\.\.\./i })).toBeDisabled()
-      expect(screen.getByRole("button", { name: /Save Changes/i })).toBeDisabled()
-      expect(screen.getByRole("button", { name: /Backfill Recent Emails/i })).toBeDisabled()
-
-      resolveReprocess({
-        checked: 10,
-        updated: 6,
-        ingested: 2,
-        folders_scanned: ["INBOX", "Archive"],
-      })
-
-      await waitFor(() => {
-        expect(mockedApi.reprocessNewsletter).toHaveBeenCalledWith("1", {
-          days: 45,
-          limit: 60,
+      mockedApi.startAsyncReprocess.mockResolvedValueOnce(
+        makeJobStatus({
+          job_id: "rp-1",
+          kind: "reprocess",
+          status: "running",
+          current_folder: "INBOX",
+          checked: 3,
+          updated: 1,
         })
-        expect(mockedToast.success).toHaveBeenCalledWith(
-          "Reprocess complete: updated 6, added 2 (checked 10)."
+      )
+      mockedApi.getNewsletterJob
+        .mockResolvedValueOnce(
+          makeJobStatus({
+            job_id: "rp-1",
+            kind: "reprocess",
+            status: "running",
+            current_folder: "Archive",
+            checked: 12,
+            updated: 5,
+          })
         )
-        expect(handleReprocessSuccess).toHaveBeenCalledTimes(1)
-        expect(handleSuccess).not.toHaveBeenCalled()
-        expect(handleOpenChange).not.toHaveBeenCalled()
-      })
+        .mockResolvedValueOnce(
+          makeJobStatus({
+            job_id: "rp-1",
+            kind: "reprocess",
+            status: "completed",
+            checked: 10,
+            updated: 6,
+            ingested: 2,
+            folders_scanned: ["INBOX", "Archive"],
+          })
+        )
+
+      try {
+        render(
+          <NewsletterDialog
+            newsletter={mockNewsletter}
+            isOpen={true}
+            folderOptions={["INBOX", "Archive"]}
+            onOpenChange={handleOpenChange}
+            onSuccess={handleSuccess}
+            onReprocessSuccess={handleReprocessSuccess}
+          />
+        )
+
+        const daysInput = screen.getByLabelText("Reprocess Days")
+        const limitInput = screen.getByLabelText("Reprocess Max Emails")
+        expect(daysInput).toHaveValue(30)
+        expect(limitInput).toHaveValue(25)
+
+        fireEvent.change(daysInput, { target: { value: "45" } })
+        fireEvent.change(limitInput, { target: { value: "60" } })
+        fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
+
+        await waitFor(() => {
+          expect(screen.getByRole("status")).toHaveTextContent(
+            "Scanning INBOX… 3 checked, 1 updated"
+          )
+        })
+        expect(screen.getByRole("button", { name: /Reprocessing\.\.\./i })).toBeDisabled()
+        expect(screen.getByRole("button", { name: /Save Changes/i })).toBeDisabled()
+        expect(screen.getByRole("button", { name: /Backfill Recent Emails/i })).toBeDisabled()
+
+        jest.advanceTimersByTime(1500)
+        await waitFor(() => {
+          expect(screen.getByRole("status")).toHaveTextContent(
+            "Scanning Archive… 12 checked, 5 updated"
+          )
+        })
+
+        jest.advanceTimersByTime(1500)
+        await waitFor(() => {
+          expect(mockedApi.startAsyncReprocess).toHaveBeenCalledWith("1", {
+            days: 45,
+            limit: 60,
+          })
+          expect(mockedToast.success).toHaveBeenCalledWith(
+            "Reprocess complete: updated 6, added 2 (checked 10)."
+          )
+          expect(handleReprocessSuccess).toHaveBeenCalledTimes(1)
+          expect(handleSuccess).not.toHaveBeenCalled()
+          expect(handleOpenChange).not.toHaveBeenCalled()
+        })
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    it("surfaces failed async job errors via error toast and cleans up timers on unmount", async () => {
+      jest.useFakeTimers()
+      mockedApi.startAsyncReprocess.mockResolvedValueOnce(
+        makeJobStatus({
+          job_id: "rp-fail",
+          kind: "reprocess",
+          status: "running",
+          current_folder: "INBOX",
+        })
+      )
+      mockedApi.getNewsletterJob.mockResolvedValueOnce(
+        makeJobStatus({
+          job_id: "rp-fail",
+          kind: "reprocess",
+          status: "failed",
+          error: "IMAP connection reset",
+        })
+      )
+
+      try {
+        const { unmount } = render(
+          <NewsletterDialog
+            newsletter={mockNewsletter}
+            isOpen={true}
+            folderOptions={["INBOX"]}
+            onOpenChange={handleOpenChange}
+            onSuccess={handleSuccess}
+          />
+        )
+
+        fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
+        await waitFor(() => {
+          expect(mockedApi.startAsyncReprocess).toHaveBeenCalledTimes(1)
+        })
+
+        jest.advanceTimersByTime(1500)
+        await waitFor(() => {
+          expect(mockedToast.error).toHaveBeenCalledWith("IMAP connection reset")
+          expect(screen.getByRole("button", { name: /Reprocess Feed/i })).toBeEnabled()
+        })
+
+        // Start another job and unmount immediately -> should not poll after unmount
+        mockedApi.startAsyncBackfill.mockResolvedValueOnce(
+          makeJobStatus({
+            job_id: "bf-unmount",
+            kind: "backfill",
+            status: "running",
+          })
+        )
+        fireEvent.click(screen.getByRole("button", { name: /Backfill Recent Emails/i }))
+        await waitFor(() => {
+          expect(mockedApi.startAsyncBackfill).toHaveBeenCalledTimes(1)
+        })
+        unmount()
+        jest.advanceTimersByTime(6000)
+        expect(mockedApi.getNewsletterJob).toHaveBeenCalledTimes(1)
+      } finally {
+        jest.useRealTimers()
+      }
     })
 
     it("validates reprocess days and max emails bounds before calling API", async () => {
@@ -594,7 +744,7 @@ describe("NewsletterDialog", () => {
 
       fireEvent.change(screen.getByLabelText("Reprocess Days"), { target: { value: "91" } })
       fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
-      expect(mockedApi.reprocessNewsletter).not.toHaveBeenCalled()
+      expect(mockedApi.startAsyncReprocess).not.toHaveBeenCalled()
       expect(mockedToast.error).toHaveBeenCalledWith(
         "Reprocess days must be a whole number between 1 and 90."
       )
@@ -602,7 +752,7 @@ describe("NewsletterDialog", () => {
       fireEvent.change(screen.getByLabelText("Reprocess Days"), { target: { value: "30" } })
       fireEvent.change(screen.getByLabelText("Reprocess Max Emails"), { target: { value: "101" } })
       fireEvent.click(screen.getByRole("button", { name: /Reprocess Feed/i }))
-      expect(mockedApi.reprocessNewsletter).not.toHaveBeenCalled()
+      expect(mockedApi.startAsyncReprocess).not.toHaveBeenCalled()
       expect(mockedToast.error).toHaveBeenCalledWith(
         "Reprocess max emails must be a whole number between 1 and 100."
       )
@@ -620,7 +770,7 @@ describe("NewsletterDialog", () => {
       expect(screen.queryByText("Reprocess Feed from IMAP")).not.toBeInTheDocument()
     })
 
-    it("submits trimmed icon_url, strip_after_text, and subject_strip_prefix in add mode", async () => {
+    it("submits trimmed icon_url, strip_before_text, strip_after_text, and subject_strip_prefix in add mode", async () => {
       mockedApi.createNewsletter.mockResolvedValueOnce({
         ...mockNewsletter,
         id: "new-v4",
@@ -636,10 +786,13 @@ describe("NewsletterDialog", () => {
       )
 
       const iconInput = screen.getByLabelText(/Feed Icon URL \(optional\)/i)
+      const beforeInput = screen.getByLabelText(/Strip Content Before Text \(optional\)/i)
       const cutoffInput = screen.getByLabelText(/Footer Cutoff Text \(optional\)/i)
       const prefixInput = screen.getByLabelText(/Subject Prefix to Strip \(optional\)/i)
 
       expect(iconInput).toHaveAttribute("id", "icon_url")
+      expect(beforeInput).toHaveAttribute("id", "strip_before_text")
+      expect(beforeInput).toHaveAttribute("maxLength", "200")
       expect(cutoffInput).toHaveAttribute("id", "strip_after_text")
       expect(cutoffInput).toHaveAttribute("maxLength", "200")
       expect(prefixInput).toHaveAttribute("id", "subject_strip_prefix")
@@ -650,6 +803,7 @@ describe("NewsletterDialog", () => {
         target: { value: "news@polished.example.com" },
       })
       fireEvent.change(iconInput, { target: { value: "  https://polished.example.com/favicon.ico  " } })
+      fireEvent.change(beforeInput, { target: { value: "  View in browser  " } })
       fireEvent.change(cutoffInput, { target: { value: "  Forwarded this email?  " } })
       fireEvent.change(prefixInput, { target: { value: "  [Weekly Digest]  " } })
 
@@ -659,6 +813,7 @@ describe("NewsletterDialog", () => {
         expect(mockedApi.createNewsletter).toHaveBeenCalledWith(
           expect.objectContaining({
             icon_url: "https://polished.example.com/favicon.ico",
+            strip_before_text: "View in browser",
             strip_after_text: "Forwarded this email?",
             subject_strip_prefix: "[Weekly Digest]",
           })
@@ -666,10 +821,11 @@ describe("NewsletterDialog", () => {
       })
     })
 
-    it("prefills and updates icon_url, strip_after_text, and subject_strip_prefix in edit mode", async () => {
+    it("prefills and updates icon_url, strip_before_text, strip_after_text, and subject_strip_prefix in edit mode", async () => {
       mockedApi.updateNewsletter.mockResolvedValueOnce({
         ...mockNewsletter,
         icon_url: null,
+        strip_before_text: "Read online",
         strip_after_text: "Unsubscribe",
         subject_strip_prefix: "[Digest]",
       })
@@ -679,6 +835,7 @@ describe("NewsletterDialog", () => {
           newsletter={{
             ...mockNewsletter,
             icon_url: "https://example.com/old.ico",
+            strip_before_text: "View in browser",
             strip_after_text: "Forwarded this email?",
             subject_strip_prefix: "[Old]",
           }}
@@ -690,14 +847,17 @@ describe("NewsletterDialog", () => {
       )
 
       const iconInput = screen.getByLabelText(/Feed Icon URL \(optional\)/i)
+      const beforeInput = screen.getByLabelText(/Strip Content Before Text \(optional\)/i)
       const cutoffInput = screen.getByLabelText(/Footer Cutoff Text \(optional\)/i)
       const prefixInput = screen.getByLabelText(/Subject Prefix to Strip \(optional\)/i)
 
       expect(iconInput).toHaveValue("https://example.com/old.ico")
+      expect(beforeInput).toHaveValue("View in browser")
       expect(cutoffInput).toHaveValue("Forwarded this email?")
       expect(prefixInput).toHaveValue("[Old]")
 
       fireEvent.change(iconInput, { target: { value: "   " } })
+      fireEvent.change(beforeInput, { target: { value: "Read online" } })
       fireEvent.change(cutoffInput, { target: { value: "Unsubscribe" } })
       fireEvent.change(prefixInput, { target: { value: "[Digest]" } })
 
@@ -708,11 +868,61 @@ describe("NewsletterDialog", () => {
           "1",
           expect.objectContaining({
             icon_url: null,
+            strip_before_text: "Read online",
             strip_after_text: "Unsubscribe",
             subject_strip_prefix: "[Digest]",
           })
         )
       })
+    })
+
+    it("renders Unsubscribe link in edit mode only for safe http/https/mailto URLs", () => {
+      const { rerender } = render(
+        <NewsletterDialog
+          newsletter={{
+            ...mockNewsletter,
+            unsubscribe_url: "https://example.com/unsub?token=abc",
+          }}
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+      const httpsUnsub = screen.getByRole("link", { name: /Unsubscribe/i })
+      expect(httpsUnsub).toHaveAttribute("href", "https://example.com/unsub?token=abc")
+      expect(httpsUnsub).toHaveAttribute("target", "_blank")
+      expect(httpsUnsub).toHaveAttribute("rel", "noopener noreferrer")
+
+      rerender(
+        <NewsletterDialog
+          newsletter={{
+            ...mockNewsletter,
+            unsubscribe_url: "mailto:leave@example.com",
+          }}
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+      const mailtoUnsub = screen.getByRole("link", { name: /Unsubscribe/i })
+      expect(mailtoUnsub).toHaveAttribute("href", "mailto:leave@example.com")
+      expect(mailtoUnsub).not.toHaveAttribute("target")
+
+      rerender(
+        <NewsletterDialog
+          newsletter={{
+            ...mockNewsletter,
+            unsubscribe_url: "javascript:alert(1)",
+          }}
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+      expect(screen.queryByRole("link", { name: /Unsubscribe/i })).not.toBeInTheDocument()
     })
 
     it.each([
@@ -746,6 +956,76 @@ describe("NewsletterDialog", () => {
         )
       })
       expect(mockedApi.createNewsletter).not.toHaveBeenCalled()
+    })
+
+    it("shows inline blur validation error for invalid sender emails and clears when corrected", () => {
+      render(
+        <NewsletterDialog
+          isOpen={true}
+          folderOptions={[]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      const senderInput = screen.getByPlaceholderText(SENDER_PLACEHOLDER)
+      fireEvent.change(senderInput, { target: { value: "invalid-sender" } })
+      fireEvent.blur(senderInput)
+
+      expect(senderInput).toHaveAttribute("aria-invalid", "true")
+      expect(
+        screen.getByText(/Enter a valid email address or wildcard pattern/i)
+      ).toBeInTheDocument()
+
+      fireEvent.change(senderInput, { target: { value: "valid@example.com" } })
+      expect(senderInput).toHaveAttribute("aria-invalid", "false")
+      expect(
+        screen.queryByText(/Enter a valid email address or wildcard pattern/i)
+      ).not.toBeInTheDocument()
+    })
+
+    it("resets IMAP action inputs and inline confirmations when reopened", () => {
+      const { rerender } = render(
+        <NewsletterDialog
+          newsletter={mockNewsletter}
+          isOpen={true}
+          folderOptions={["INBOX"]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      fireEvent.change(screen.getByLabelText("Days"), { target: { value: "21" } })
+      fireEvent.change(screen.getByLabelText("Reprocess Days"), { target: { value: "60" } })
+      fireEvent.click(screen.getByRole("button", { name: /Rotate Feed URL/i }))
+      fireEvent.click(screen.getByRole("button", { name: /Delete Newsletter/i }))
+
+      expect(screen.getByRole("button", { name: /Confirm Rotate/i })).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: /Confirm Delete/i })).toBeInTheDocument()
+
+      rerender(
+        <NewsletterDialog
+          newsletter={mockNewsletter}
+          isOpen={false}
+          folderOptions={["INBOX"]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+      rerender(
+        <NewsletterDialog
+          newsletter={mockNewsletter}
+          isOpen={true}
+          folderOptions={["INBOX"]}
+          onOpenChange={handleOpenChange}
+          onSuccess={handleSuccess}
+        />
+      )
+
+      expect(screen.getByLabelText("Days")).toHaveValue(7)
+      expect(screen.getByLabelText("Reprocess Days")).toHaveValue(30)
+      expect(screen.queryByRole("button", { name: /Confirm Rotate/i })).not.toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: /Confirm Delete/i })).not.toBeInTheDocument()
     })
   })
 })

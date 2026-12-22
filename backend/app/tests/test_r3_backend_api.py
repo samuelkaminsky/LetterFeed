@@ -768,6 +768,7 @@ def test_export_and_import_newsletters_round_trip_and_isolation(
         "mark_as_read": True,
         "keep_in_folder": True,
         "icon_url": None,
+        "strip_before_text": None,
         "strip_after_text": None,
         "subject_strip_prefix": None,
     }

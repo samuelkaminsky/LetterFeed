@@ -8,9 +8,16 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.logging import get_logger
+from app.core.newsletter_jobs import (
+    NewsletterJobKind,
+    NewsletterJobStatus,
+    get_latest_newsletter_job,
+    get_newsletter_job,
+)
 from app.core.sanitization import (
     sanitize_html,
     strip_after_marker,
+    strip_before_marker,
     strip_control_chars,
 )
 from app.crud.entries import create_entry, delete_entry, get_entries_by_newsletter
@@ -48,6 +55,8 @@ from app.services.email_processor import (
     backfill_newsletter_emails,
     reextract_newsletter_entries,
     reprocess_newsletter_emails,
+    start_background_backfill,
+    start_background_reprocess,
 )
 
 logger = get_logger(__name__)
@@ -100,6 +109,10 @@ def preview_extract_html(payload: PreviewExtractRequest) -> PreviewExtractRespon
         logger.warning(f"Readability extraction failed during preview: {e}")
         extracted = raw_sanitized
 
+    if payload.strip_before_text and payload.strip_before_text.strip():
+        raw_sanitized = strip_before_marker(raw_sanitized, payload.strip_before_text)
+        extracted = strip_before_marker(extracted, payload.strip_before_text)
+
     if payload.strip_after_text and payload.strip_after_text.strip():
         raw_sanitized = strip_after_marker(raw_sanitized, payload.strip_after_text)
         extracted = strip_after_marker(extracted, payload.strip_after_text)
@@ -134,6 +147,7 @@ def export_newsletters(db: Session = Depends(get_db)) -> NewsletterExportPayload
             mark_as_read=nl.mark_as_read,
             keep_in_folder=bool(nl.keep_in_folder),
             icon_url=nl.icon_url,
+            strip_before_text=nl.strip_before_text,
             strip_after_text=nl.strip_after_text,
             subject_strip_prefix=nl.subject_strip_prefix,
         )
@@ -215,6 +229,15 @@ def import_newsletters(
             registered_senders.update(item_sender_set)
 
     return NewsletterImportResponse(created=created, skipped=skipped, errors=errors)
+
+
+@router.get("/newsletters/jobs/{job_id}", response_model=NewsletterJobStatus)
+def read_newsletter_job(job_id: str) -> NewsletterJobStatus:
+    """Retrieve the status snapshot for a background newsletter job."""
+    job = get_newsletter_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
 
 
 @router.get("/newsletters/{newsletter_id}", response_model=Newsletter)
@@ -342,6 +365,82 @@ def reprocess_newsletter(
     except RuntimeError as exc:
         logger.error(f"IMAP reprocess failed for newsletter_id={newsletter_id}: {exc}")
         raise HTTPException(status_code=502, detail=str(exc))
+
+
+@router.get(
+    "/newsletters/{newsletter_id}/jobs/latest",
+    response_model=NewsletterJobStatus | None,
+)
+def read_latest_newsletter_job(
+    newsletter_id: str,
+    kind: NewsletterJobKind | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> NewsletterJobStatus | None:
+    """Retrieve the most recent background job for a newsletter."""
+    db_newsletter = get_newsletter_by_identifier(db, identifier=newsletter_id)
+    if db_newsletter is None:
+        raise HTTPException(status_code=404, detail="Newsletter not found")
+    return get_latest_newsletter_job(db_newsletter.id, kind=kind)
+
+
+@router.post(
+    "/newsletters/{newsletter_id}/backfill/async",
+    status_code=202,
+    response_model=NewsletterJobStatus,
+)
+def backfill_newsletter_async(
+    newsletter_id: str,
+    payload: BackfillRequest = Body(default_factory=BackfillRequest),
+    db: Session = Depends(get_db),
+) -> NewsletterJobStatus:
+    """Start an asynchronous read-only IMAP backfill job for a newsletter."""
+    logger.info(
+        f"Request to start async backfill for newsletter_id={newsletter_id} "
+        f"(days={payload.days}, limit={payload.limit})"
+    )
+    try:
+        return start_background_backfill(
+            db, newsletter_id, days=payload.days, limit=payload.limit
+        )
+    except ProcessingInProgressError as exc:
+        logger.warning(
+            f"Async backfill rejected for newsletter_id={newsletter_id}: {exc}"
+        )
+        raise HTTPException(status_code=409, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post(
+    "/newsletters/{newsletter_id}/reprocess/async",
+    status_code=202,
+    response_model=NewsletterJobStatus,
+)
+def reprocess_newsletter_async(
+    newsletter_id: str,
+    payload: ReprocessRequest = Body(default_factory=ReprocessRequest),
+    db: Session = Depends(get_db),
+) -> NewsletterJobStatus:
+    """Start an asynchronous IMAP reprocess job for a newsletter."""
+    logger.info(
+        f"Request to start async reprocess for newsletter_id={newsletter_id} "
+        f"(days={payload.days}, limit={payload.limit})"
+    )
+    try:
+        return start_background_reprocess(
+            db, newsletter_id, days=payload.days, limit=payload.limit
+        )
+    except ProcessingInProgressError as exc:
+        logger.warning(
+            f"Async reprocess rejected for newsletter_id={newsletter_id}: {exc}"
+        )
+        raise HTTPException(status_code=409, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post(

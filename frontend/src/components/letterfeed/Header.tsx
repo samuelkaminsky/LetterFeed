@@ -14,7 +14,7 @@ import {
 } from "@/lib/theme"
 import { isToastedError } from "@/lib/utils"
 import { useAuth } from "@/hooks/useAuth"
-import { Compass, LogOut, Mail, Monitor, Moon, Plus, Settings, Sun, Loader2 } from "lucide-react"
+import { Compass, LogOut, Mail, Monitor, Moon, Plus, Search, Settings, Sun, Loader2 } from "lucide-react"
 import Image from "next/image"
 import { toast } from "sonner"
 
@@ -33,6 +33,7 @@ const THEME_META: Record<
 interface HeaderProps {
   onOpenAddNewsletter: () => void
   onOpenDiscover?: () => void
+  onOpenSearch?: () => void
   onOpenSettings: () => void
   onProcessSuccess?: () => void
   onSyncStatusChange?: (status: SyncStatus) => void
@@ -56,6 +57,7 @@ async function safeGetSyncStatus(): Promise<SyncStatus | undefined> {
 export function Header({
   onOpenAddNewsletter,
   onOpenDiscover,
+  onOpenSearch,
   onOpenSettings,
   onProcessSuccess,
   onSyncStatusChange,
@@ -190,6 +192,13 @@ export function Header({
           <Button variant="outline" onClick={onOpenDiscover} disabled={isProcessing}>
             <Compass className="w-4 h-4 mr-2" />
             Discover
+          </Button>
+        )}
+
+        {onOpenSearch && (
+          <Button variant="outline" onClick={onOpenSearch}>
+            <Search className="w-4 h-4 mr-2" />
+            Search Entries
           </Button>
         )}
 

@@ -6,7 +6,11 @@ import {
   deleteNewsletter,
   rotateNewsletterId,
   backfillNewsletter,
+  startAsyncBackfill,
   reprocessNewsletter,
+  startAsyncReprocess,
+  getNewsletterJob,
+  searchEntries,
   getNewsletterEntries,
   deleteNewsletterEntry,
   previewExtractHtml,
@@ -652,7 +656,111 @@ describe("API Functions", () => {
         credentials: "same-origin",
       })
 
+      mockFetch(response)
+      await expect(
+        previewExtractHtml("<div>raw</div>", {
+          stripBeforeText: "  View in browser  ",
+          stripAfterText: "  Unsubscribe  ",
+        })
+      ).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/preview-extract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          html: "<div>raw</div>",
+          strip_after_text: "Unsubscribe",
+          strip_before_text: "View in browser",
+        }),
+        credentials: "same-origin",
+      })
+
+      mockFetch(response)
+      await expect(
+        previewExtractHtml("<div>raw</div>", { stripBeforeText: "  ", stripAfterText: null })
+      ).resolves.toEqual(response)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/preview-extract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ html: "<div>raw</div>" }),
+        credentials: "same-origin",
+      })
+
       expect(getBackupDownloadUrl()).toBe(`${API_BASE_URL}/imap/backup`)
+    })
+
+    it("searches entries and starts/polls async backfill and reprocess jobs", async () => {
+      const searchResponse = {
+        query: "compilers",
+        total: 1,
+        limit: 20,
+        offset: 0,
+        results: [
+          {
+            id: "e-1",
+            newsletter_id: "nl-1",
+            newsletter_name: "Tech Weekly",
+            subject: "Compilers",
+            snippet: "...compilers...",
+            body: "<p>Compilers</p>",
+            received_at: "2026-12-20T12:00:00Z",
+            url: null,
+          },
+        ],
+      }
+      mockFetch(searchResponse)
+      await expect(
+        searchEntries("  compilers  ", { newsletterId: "nl-1", limit: 20, offset: 0 })
+      ).resolves.toEqual(searchResponse)
+      expect(fetch).toHaveBeenLastCalledWith(
+        `${API_BASE_URL}/entries/search?q=compilers&newsletter_id=nl-1&limit=20&offset=0`,
+        { credentials: "same-origin" }
+      )
+
+      const jobStatus = {
+        job_id: "abc123def456",
+        kind: "backfill" as const,
+        newsletter_id: "nl/1",
+        status: "running" as const,
+        checked: 0,
+        updated: 0,
+        ingested: 0,
+        skipped_existing: 0,
+        folders_scanned: [],
+        current_folder: "INBOX",
+        error: null,
+        started_at: "2026-12-22T15:00:00Z",
+        finished_at: null,
+      }
+      mockFetch(jobStatus)
+      await expect(startAsyncBackfill("nl/1", { days: 14, limit: 20 })).resolves.toEqual(jobStatus)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/nl%2F1/backfill/async`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ days: 14, limit: 20 }),
+        credentials: "same-origin",
+      })
+
+      const reprocessJob = { ...jobStatus, kind: "reprocess" as const }
+      mockFetch(reprocessJob)
+      await expect(startAsyncReprocess("nl-1")).resolves.toEqual(reprocessJob)
+      expect(fetch).toHaveBeenLastCalledWith(`${API_BASE_URL}/newsletters/nl-1/reprocess/async`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ days: 30, limit: 25 }),
+        credentials: "same-origin",
+      })
+
+      mockFetch(reprocessJob)
+      await expect(getNewsletterJob("abc123def456")).resolves.toEqual(reprocessJob)
+      expect(fetch).toHaveBeenLastCalledWith(
+        `${API_BASE_URL}/newsletters/jobs/abc123def456`,
+        { credentials: "same-origin" }
+      )
+
+      // getNewsletterJob suppresses toasts on error
+      mockFetchError({ detail: "Job not found" }, "Not Found", 404)
+      await expect(getNewsletterJob("missing")).rejects.toThrow("Job not found")
+      expect(toast.error).not.toHaveBeenCalled()
     })
 
     it("discovers inbox senders with default and custom options", async () => {

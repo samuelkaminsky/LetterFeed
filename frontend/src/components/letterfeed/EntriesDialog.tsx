@@ -44,6 +44,7 @@ type PreviewMode = "raw_sanitized" | "extracted"
 interface CachedPreview {
   result: PreviewExtractResponse
   stripAfterText: string
+  stripBeforeText: string
 }
 
 function hasRemoteImages(html: string): boolean {
@@ -90,6 +91,9 @@ export function EntriesDialog({
   const [previewMode, setPreviewMode] = useState<PreviewMode>("extracted")
   const [isExtracting, setIsExtracting] = useState(false)
   const [loadRemoteImages, setLoadRemoteImages] = useState(false)
+  const [testStripBeforeText, setTestStripBeforeText] = useState(
+    newsletter?.strip_before_text ?? ""
+  )
   const [testStripAfterText, setTestStripAfterText] = useState(
     newsletter?.strip_after_text ?? ""
   )
@@ -102,6 +106,7 @@ export function EntriesDialog({
   const reextractRequestIdRef = useRef(0)
 
   const newsletterId = newsletter?.id ?? null
+  const newsletterStripBeforeText = newsletter?.strip_before_text ?? ""
   const newsletterStripAfterText = newsletter?.strip_after_text ?? ""
 
   // Reset dialog state when opening or switching newsletters (adjusting state on prop change).
@@ -119,6 +124,7 @@ export function EntriesDialog({
       setPreviewMode("extracted")
       setIsExtracting(false)
       setLoadRemoteImages(false)
+      setTestStripBeforeText(newsletterStripBeforeText)
       setTestStripAfterText(newsletterStripAfterText)
       setIsConfirmingDelete(false)
       setIsDeleting(false)
@@ -159,9 +165,12 @@ export function EntriesDialog({
   const selectedEntry = entries.find((entry) => entry.id === selectedEntryId) ?? entries[0] ?? null
   const currentCachedPreview = selectedEntry ? previewCache[selectedEntry.id] : undefined
   const currentPreview = currentCachedPreview?.result
+  const normalizedBeforeCutoff = testStripBeforeText.trim()
   const normalizedCutoff = testStripAfterText.trim()
   const isCutoffDirty = Boolean(
-    currentCachedPreview && currentCachedPreview.stripAfterText !== normalizedCutoff
+    currentCachedPreview &&
+      (currentCachedPreview.stripAfterText !== normalizedCutoff ||
+        currentCachedPreview.stripBeforeText !== normalizedBeforeCutoff)
   )
 
   const previewHtml = selectedEntry
@@ -218,21 +227,34 @@ export function EntriesDialog({
   const handleTestReadability = async () => {
     if (!selectedEntry) return
     const cached = previewCache[selectedEntry.id]
-    if (cached && cached.stripAfterText === normalizedCutoff) {
+    if (
+      cached &&
+      cached.stripAfterText === normalizedCutoff &&
+      cached.stripBeforeText === normalizedBeforeCutoff
+    ) {
       setPreviewMode((prev) => (prev === "extracted" ? "raw_sanitized" : "extracted"))
       return
     }
     const requestId = ++extractRequestIdRef.current
-    const cutoffForRequest = normalizedCutoff
+    const afterCutoffForRequest = normalizedCutoff
+    const beforeCutoffForRequest = normalizedBeforeCutoff
     setIsExtracting(true)
     try {
-      const result = cutoffForRequest
-        ? await previewExtractHtml(selectedEntry.body, cutoffForRequest)
-        : await previewExtractHtml(selectedEntry.body)
+      const result =
+        afterCutoffForRequest || beforeCutoffForRequest
+          ? await previewExtractHtml(selectedEntry.body, {
+              stripAfterText: afterCutoffForRequest || null,
+              stripBeforeText: beforeCutoffForRequest || null,
+            })
+          : await previewExtractHtml(selectedEntry.body)
       if (extractRequestIdRef.current !== requestId) return
       setPreviewCache((prev) => ({
         ...prev,
-        [selectedEntry.id]: { result, stripAfterText: cutoffForRequest },
+        [selectedEntry.id]: {
+          result,
+          stripAfterText: afterCutoffForRequest,
+          stripBeforeText: beforeCutoffForRequest,
+        },
       }))
       if (!cached) {
         setPreviewMode("extracted")
@@ -575,28 +597,53 @@ export function EntriesDialog({
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label
-                      htmlFor="entries-test-strip-after"
-                      className="text-xs text-muted-foreground whitespace-nowrap"
-                    >
-                      Test footer cutoff
-                    </label>
-                    <Input
-                      id="entries-test-strip-after"
-                      type="text"
-                      value={testStripAfterText}
-                      onChange={(e) => setTestStripAfterText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && (!currentCachedPreview || isCutoffDirty)) {
-                          e.preventDefault()
-                          void handleTestReadability()
-                        }
-                      }}
-                      placeholder="Optional text to strip after..."
-                      disabled={isExtracting || isDeleting || isReextracting}
-                      className="h-7 text-xs flex-1 min-w-[180px]"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <label
+                        htmlFor="entries-test-strip-before"
+                        className="text-xs text-muted-foreground whitespace-nowrap"
+                      >
+                        Test header cutoff
+                      </label>
+                      <Input
+                        id="entries-test-strip-before"
+                        type="text"
+                        value={testStripBeforeText}
+                        onChange={(e) => setTestStripBeforeText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && (!currentCachedPreview || isCutoffDirty)) {
+                            e.preventDefault()
+                            void handleTestReadability()
+                          }
+                        }}
+                        placeholder="Optional text to strip before..."
+                        disabled={isExtracting || isDeleting || isReextracting}
+                        className="h-7 text-xs flex-1 min-w-0"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <label
+                        htmlFor="entries-test-strip-after"
+                        className="text-xs text-muted-foreground whitespace-nowrap"
+                      >
+                        Test footer cutoff
+                      </label>
+                      <Input
+                        id="entries-test-strip-after"
+                        type="text"
+                        value={testStripAfterText}
+                        onChange={(e) => setTestStripAfterText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && (!currentCachedPreview || isCutoffDirty)) {
+                            e.preventDefault()
+                            void handleTestReadability()
+                          }
+                        }}
+                        placeholder="Optional text to strip after..."
+                        disabled={isExtracting || isDeleting || isReextracting}
+                        className="h-7 text-xs flex-1 min-w-0"
+                      />
+                    </div>
                   </div>
                 </div>
 

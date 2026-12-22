@@ -23,8 +23,10 @@ _TAG_PATTERN = re.compile(r"^[a-z0-9 _-]+$")
 _MAX_TAGS = 20
 _MAX_TAG_LENGTH = 40
 _MAX_ICON_URL_LENGTH = 500
+_MAX_STRIP_BEFORE_TEXT_LENGTH = 200
 _MAX_STRIP_AFTER_TEXT_LENGTH = 200
 _MAX_SUBJECT_STRIP_PREFIX_LENGTH = 120
+_MAX_UNSUBSCRIBE_URL_LENGTH = 2048
 
 
 def _validate_sender_email(value: str) -> str:
@@ -100,6 +102,9 @@ class NewsletterBase(BaseModel):
     mark_as_read: bool | None = None
     keep_in_folder: bool = False
     icon_url: str | None = None
+    strip_before_text: str | None = Field(
+        default=None, max_length=_MAX_STRIP_BEFORE_TEXT_LENGTH
+    )
     strip_after_text: str | None = None
     subject_strip_prefix: str | None = None
 
@@ -185,6 +190,19 @@ class NewsletterBase(BaseModel):
             raise ValueError("Icon URL must include a valid host")
         return stripped
 
+    @field_validator("strip_before_text", mode="before")
+    @classmethod
+    def validate_strip_before_text(cls, v: object) -> object:
+        """Trim strip_before_text and normalize blank strings to None before length checks."""
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            return v
+        stripped = v.strip()
+        if not stripped:
+            return None
+        return stripped
+
     @field_validator("strip_after_text")
     @classmethod
     def validate_strip_after_text(cls, v: str | None) -> str | None:
@@ -235,6 +253,9 @@ class Newsletter(NewsletterBase):
     senders: list[Sender] = Field(default_factory=list)
     entries_count: int
     last_received_at: datetime | None = None
+    unsubscribe_url: str | None = Field(
+        default=None, max_length=_MAX_UNSUBSCRIBE_URL_LENGTH
+    )
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -253,9 +274,23 @@ class PreviewExtractRequest(BaseModel):
     """Request body for previewing HTML sanitization and readability extraction."""
 
     html: str = Field(..., max_length=500_000)
+    strip_before_text: str | None = Field(
+        default=None, max_length=_MAX_STRIP_BEFORE_TEXT_LENGTH
+    )
     strip_after_text: str | None = Field(
         default=None, max_length=_MAX_STRIP_AFTER_TEXT_LENGTH
     )
+
+    @field_validator("strip_before_text", mode="before")
+    @classmethod
+    def validate_strip_before_text(cls, v: object) -> object:
+        """Trim strip_before_text and normalize blank strings to None."""
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            return v
+        stripped = v.strip()
+        return stripped or None
 
 
 class PreviewExtractResponse(BaseModel):

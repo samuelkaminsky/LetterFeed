@@ -86,6 +86,12 @@ class Settings(BaseSettings):
     smtp_username: str | None = None
     smtp_password: str | None = None
     notification_email_to: str | None = None
+    alert_webhook_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "ALERT_WEBHOOK_URL", "LETTERFEED_ALERT_WEBHOOK_URL"
+        ),
+    )
     sync_failure_alert_threshold: int = Field(default=3, ge=1)
     sync_failure_alert_cooldown_minutes: int = Field(default=360, ge=1)
     cors_origins: str = Field(

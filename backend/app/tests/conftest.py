@@ -24,10 +24,12 @@ def setup_and_teardown_db():
     every test.
     """
     from app.core.auth import clear_auth_credentials_cache
+    from app.core.newsletter_jobs import reset_newsletter_jobs
     from app.core.sync_status import reset_sync_status
     from app.crud.entries import _latest_timestamp_cache, bump_metadata_version
     from app.crud.feed_cache import _feed_gzip_cache, _feed_memory_cache
     from app.crud.newsletters import clear_identity_cache
+    from app.crud.search import drop_entries_fts, init_entries_fts
     from app.crud.settings import clear_master_feed_token_cache
     from app.services.email_processor import reset_failure_alert_state
 
@@ -40,12 +42,15 @@ def setup_and_teardown_db():
         clear_master_feed_token_cache()
         reset_sync_status()
         reset_failure_alert_state()
+        reset_newsletter_jobs()
         bump_metadata_version()
 
     _clear_caches()
 
     Base.metadata.create_all(bind=engine)
+    init_entries_fts(engine)
     yield
+    drop_entries_fts(engine)
     Base.metadata.drop_all(bind=engine)
 
     _clear_caches()
