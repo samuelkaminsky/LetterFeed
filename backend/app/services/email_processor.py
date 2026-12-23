@@ -444,6 +444,27 @@ def _recover_interrupted_archives(
         _close_imap_connection(recovery_mail)
 
 
+def _record_archive_failure(
+    mail: imaplib.IMAP4,
+    email_id: str,
+    error_msg: str,
+    *,
+    marked_read: bool,
+    archive_errors: list[str] | None,
+    pending_archive_uids: list[str] | None,
+    log_error: bool = True,
+) -> None:
+    r"""Record an archive failure, rolling back \Seen before dropping the pending UID."""
+    if log_error:
+        logger.error(f"{error_msg} Leaving it in place to avoid data loss.")
+    if archive_errors is not None:
+        archive_errors.append(error_msg)
+    if marked_read:
+        _rollback_seen_flag(mail, email_id)
+    if pending_archive_uids is not None and email_id in pending_archive_uids:
+        pending_archive_uids.remove(email_id)
+
+
 def _process_single_email_detailed(
     num: str | bytes,
     mail: imaplib.IMAP4,
@@ -629,7 +650,8 @@ def _process_single_email_detailed(
 
         if (
             source_folder
-            and final_move_folder.casefold() == source_folder.strip().casefold()
+            and quote_mailbox(final_move_folder).casefold()
+            == quote_mailbox(source_folder.strip()).casefold()
         ):
             logger.warning(
                 f"Skipping archive for email uid={email_id} because destination "
@@ -659,73 +681,82 @@ def _process_single_email_detailed(
                 )
                 return False, created_count, created_newsletter_ids
 
-            error_msg = (
-                f"Failed to move email uid={email_id} to folder '{final_move_folder}' "
-                f"(status={move_status}, response={move_response})."
+            _record_archive_failure(
+                mail,
+                email_id,
+                (
+                    f"Failed to move email uid={email_id} to folder '{final_move_folder}' "
+                    f"(status={move_status}, response={move_response})."
+                ),
+                marked_read=marked_read,
+                archive_errors=archive_errors,
+                pending_archive_uids=pending_archive_uids,
             )
-            logger.error(f"{error_msg} Leaving it in place to avoid data loss.")
-            if archive_errors is not None:
-                archive_errors.append(error_msg)
-            if marked_read:
-                _rollback_seen_flag(mail, email_id)
-            if pending_archive_uids is not None and email_id in pending_archive_uids:
-                pending_archive_uids.remove(email_id)
             return False, created_count, created_newsletter_ids
 
         copy_status, copy_response = _imap_response_status(
             mail.uid("COPY", email_id, quoted_dest)
         )
         if copy_status is not None and copy_status != "OK":
-            error_msg = (
-                f"Failed to copy email uid={email_id} to folder '{final_move_folder}' "
-                f"(status={copy_status}, response={copy_response})."
+            _record_archive_failure(
+                mail,
+                email_id,
+                (
+                    f"Failed to copy email uid={email_id} to folder '{final_move_folder}' "
+                    f"(status={copy_status}, response={copy_response})."
+                ),
+                marked_read=marked_read,
+                archive_errors=archive_errors,
+                pending_archive_uids=pending_archive_uids,
             )
-            logger.error(f"{error_msg} Leaving it in place to avoid data loss.")
-            if archive_errors is not None:
-                archive_errors.append(error_msg)
-            if marked_read:
-                _rollback_seen_flag(mail, email_id)
-            if pending_archive_uids is not None and email_id in pending_archive_uids:
-                pending_archive_uids.remove(email_id)
             return False, created_count, created_newsletter_ids
 
         delete_status, delete_response = _imap_response_status(
             mail.uid("STORE", email_id, "+FLAGS", "\\Deleted")
         )
         if delete_status is not None and delete_status != "OK":
-            error_msg = (
-                f"Failed to flag email uid={email_id} as \\Deleted after copy to "
-                f"'{final_move_folder}' (status={delete_status}, response={delete_response})."
+            _record_archive_failure(
+                mail,
+                email_id,
+                (
+                    f"Failed to flag email uid={email_id} as \\Deleted after copy to "
+                    f"'{final_move_folder}' (status={delete_status}, response={delete_response})."
+                ),
+                marked_read=marked_read,
+                archive_errors=archive_errors,
+                pending_archive_uids=pending_archive_uids,
             )
-            logger.error(f"{error_msg} Leaving it in place to avoid data loss.")
-            if archive_errors is not None:
-                archive_errors.append(error_msg)
-            if marked_read:
-                _rollback_seen_flag(mail, email_id)
-            if pending_archive_uids is not None and email_id in pending_archive_uids:
-                pending_archive_uids.remove(email_id)
             return False, created_count, created_newsletter_ids
 
         if supports_uidplus:
             imaplib.Commands.setdefault("EXPUNGE", ("SELECTED",))
-            expunge_status, expunge_response = _imap_response_status(
-                mail.uid("EXPUNGE", email_id)
-            )
-            if expunge_status is None or expunge_status == "OK":
-                if (
-                    pending_archive_uids is not None
-                    and email_id in pending_archive_uids
-                ):
-                    pending_archive_uids.remove(email_id)
-                logger.info(
-                    f"Archived email uid={email_id} to '{final_move_folder}' via COPY+UID EXPUNGE."
+            try:
+                expunge_status, expunge_response = _imap_response_status(
+                    mail.uid("EXPUNGE", email_id)
                 )
-                return False, created_count, created_newsletter_ids
-            logger.warning(
-                f"UID EXPUNGE failed for email uid={email_id} "
-                f"(status={expunge_status}, response={expunge_response}); "
-                "falling back to folder EXPUNGE."
-            )
+            except (imaplib.IMAP4.abort, OSError):
+                raise
+            except Exception as exc:
+                logger.warning(
+                    f"UID EXPUNGE raised an error for email uid={email_id} ({exc}); "
+                    "falling back to folder EXPUNGE."
+                )
+            else:
+                if expunge_status is None or expunge_status == "OK":
+                    if (
+                        pending_archive_uids is not None
+                        and email_id in pending_archive_uids
+                    ):
+                        pending_archive_uids.remove(email_id)
+                    logger.info(
+                        f"Archived email uid={email_id} to '{final_move_folder}' via COPY+UID EXPUNGE."
+                    )
+                    return False, created_count, created_newsletter_ids
+                logger.warning(
+                    f"UID EXPUNGE failed for email uid={email_id} "
+                    f"(status={expunge_status}, response={expunge_response}); "
+                    "falling back to folder EXPUNGE."
+                )
 
         logger.info(
             f"Queued email uid={email_id} for archive to '{final_move_folder}' via COPY+Deleted."
@@ -738,12 +769,15 @@ def _process_single_email_detailed(
             f"Failed to process single email uid={email_id}: {e}", exc_info=True
         )
         if archiving_started:
-            if archive_errors is not None:
-                archive_errors.append(f"Failed to archive email uid={email_id}: {e}")
-            if marked_read:
-                _rollback_seen_flag(mail, email_id)
-            if pending_archive_uids is not None and email_id in pending_archive_uids:
-                pending_archive_uids.remove(email_id)
+            _record_archive_failure(
+                mail,
+                email_id,
+                f"Failed to archive email uid={email_id}: {e}",
+                marked_read=marked_read,
+                archive_errors=archive_errors,
+                pending_archive_uids=pending_archive_uids,
+                log_error=False,
+            )
     return False, created_count, created_newsletter_ids
 
 
@@ -1098,6 +1132,7 @@ def _process_emails_locked(db: Session) -> None:
                                 for uid in list(pending_archive_uids):
                                     _rollback_seen_flag(mail, uid)
                             except (imaplib.IMAP4.abort, OSError):
+                                connection_dropped = True
                                 _close_imap_connection(mail)
                                 mail = None
                                 if pending_archive_uids:

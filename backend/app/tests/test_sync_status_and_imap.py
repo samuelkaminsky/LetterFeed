@@ -373,6 +373,7 @@ def test_advertises_capability_multiline_and_uidplus():
     )
     assert advertises_capability(multiline_mail, "MOVE") is True
     assert advertises_uidplus(multiline_mail) is True
+    assert multiline_mail.capability.call_count == 1
 
     no_uidplus_mail = MagicMock()
     no_uidplus_mail.capabilities = ("IMAP4REV1",)

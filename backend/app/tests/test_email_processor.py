@@ -2234,6 +2234,37 @@ def test_process_emails_uses_uidplus_expunge_and_falls_back_on_error(
         assert call("EXPUNGE", "61") in mock_mail.uid.call_args_list
         mock_mail.expunge.assert_called_once()
         assert get_sync_status().last_status == "success"
+
+        # Now test UID EXPUNGE raising IMAP4.error -> falls back to folder-level expunge().
+        msg_3 = (
+            b"From: up@example.com\r\n"
+            b"Subject: Three\r\n"
+            b"Message-ID: <up-3>\r\n\r\n"
+            b"<p>Three</p>"
+        )
+
+        def fake_uid_error_expunge(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"62"])
+            if command == "FETCH":
+                return ("OK", [(b"1 (UID 62 BODY[])", msg_3)])
+            if command == "EXPUNGE":
+                raise imaplib.IMAP4.error("unsupported")
+            if command in ("COPY", "STORE"):
+                return ("OK", [b""])
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        mock_mail.uid.reset_mock()
+        mock_mail.expunge.reset_mock()
+        mock_mail.expunge.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = fake_uid_error_expunge
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert call("EXPUNGE", "62") in mock_mail.uid.call_args_list
+        mock_mail.expunge.assert_called_once()
+        assert get_sync_status().last_status == "success"
     finally:
         reset_sync_status()
 
@@ -2482,6 +2513,36 @@ def test_process_emails_skips_same_folder_archive(db_session: Session):
         )
         assert (
             call("STORE", "90", "+FLAGS", "\\Deleted")
+            not in mock_mail.uid.call_args_list
+        )
+        mock_mail.expunge.assert_not_called()
+        assert get_sync_status().last_status == "success"
+
+        # Also skips when the destination is quoted (e.g. '"INBOX"' vs 'INBOX').
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                search_folder="INBOX",
+                move_to_folder='"INBOX"',
+                mark_as_read=True,
+            ),
+        )
+        mock_mail.uid.reset_mock()
+        mock_mail.expunge.reset_mock()
+        mock_mail.uid.side_effect = _make_uid_mock(
+            fetch_payload=msg_bytes, search_uids=b"91"
+        )
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert not any(
+            c.args[0] in ("MOVE", "COPY") for c in mock_mail.uid.call_args_list
+        )
+        assert (
+            call("STORE", "91", "+FLAGS", "\\Deleted")
             not in mock_mail.uid.call_args_list
         )
         mock_mail.expunge.assert_not_called()
