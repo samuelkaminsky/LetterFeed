@@ -418,27 +418,29 @@ def _recover_interrupted_archives(
                 f"{conn_err or 'Unknown connection error.'}"
             )
             return
-        uid_set = ",".join(unique_ids)
-        search_status, search_messages = _imap_response_status(
-            recovery_mail.uid("SEARCH", f"UID {uid_set}")
-        )
-        if search_status != "OK":
-            logger.warning(
-                f"Failed to verify presence of email uids={unique_ids} in '{search_folder}' "
-                f"after interrupted archive (status={search_status})."
+        for start in range(0, len(unique_ids), _HEADER_FETCH_BATCH_SIZE):
+            chunk_ids = unique_ids[start : start + _HEADER_FETCH_BATCH_SIZE]
+            uid_set = ",".join(chunk_ids)
+            search_status, search_messages = _imap_response_status(
+                recovery_mail.uid("SEARCH", f"UID {uid_set}")
             )
-            return
-        found_uids = (
-            set(_split_uid_search_response(search_messages))
-            if isinstance(search_messages, (list, tuple))
-            else set()
-        )
-        for email_id in unique_ids:
-            if email_id.encode("ascii") in found_uids:
-                if _rollback_seen_flag(recovery_mail, email_id):
-                    logger.info(
-                        f"Cleared \\Seen on email uid={email_id} in '{search_folder}' after interrupted archive so the next sync retries."
-                    )
+            if search_status != "OK":
+                logger.warning(
+                    f"Failed to verify presence of email uids={chunk_ids} in '{search_folder}' "
+                    f"after interrupted archive (status={search_status})."
+                )
+                continue
+            found_uids = (
+                set(_split_uid_search_response(search_messages))
+                if isinstance(search_messages, (list, tuple))
+                else set()
+            )
+            for email_id in chunk_ids:
+                if email_id.encode("ascii") in found_uids:
+                    if _rollback_seen_flag(recovery_mail, email_id):
+                        logger.info(
+                            f"Cleared \\Seen on email uid={email_id} in '{search_folder}' after interrupted archive so the next sync retries."
+                        )
     except Exception as exc:
         logger.warning(
             f"Failed to recover interrupted archives for email uids={unique_ids} in '{search_folder}': {exc}"
@@ -625,16 +627,22 @@ def _process_single_email_detailed(
         )
         if should_mark_read:
             logger.debug(f"Marking email with uid={email_id} as read")
-            seen_status, seen_response = _imap_response_status(
-                mail.uid("STORE", email_id, "+FLAGS", "\\Seen")
-            )
-            if seen_status is None or seen_status == "OK":
-                marked_read = True
-            else:
-                logger.warning(
-                    f"Failed to mark email uid={email_id} as read "
-                    f"(status={seen_status}, response={seen_response})."
+            try:
+                seen_status, seen_response = _imap_response_status(
+                    mail.uid("STORE", email_id, "+FLAGS", "\\Seen")
                 )
+            except (imaplib.IMAP4.abort, OSError):
+                raise
+            except Exception as exc:
+                logger.warning(f"Failed to mark email uid={email_id} as read: {exc}")
+            else:
+                if seen_status is None or seen_status == "OK":
+                    marked_read = True
+                else:
+                    logger.warning(
+                        f"Failed to mark email uid={email_id} as read "
+                        f"(status={seen_status}, response={seen_response})."
+                    )
 
         should_keep_in_folder = any(bool(nl.keep_in_folder) for nl in newsletters)
         if should_keep_in_folder:
@@ -1119,7 +1127,8 @@ def _process_emails_locked(db: Session) -> None:
                                 logger.error(error_msg)
                                 folder_archive_errors.append(error_msg)
                                 for uid in list(pending_archive_uids):
-                                    _rollback_seen_flag(mail, uid)
+                                    if _rollback_seen_flag(mail, uid):
+                                        pending_archive_uids.remove(uid)
                                 pending_archive_uids.clear()
                         except (imaplib.IMAP4.abort, OSError) as e:
                             connection_dropped = True
@@ -1141,7 +1150,8 @@ def _process_emails_locked(db: Session) -> None:
                             folder_archive_errors.append(error_msg)
                             try:
                                 for uid in list(pending_archive_uids):
-                                    _rollback_seen_flag(mail, uid)
+                                    if _rollback_seen_flag(mail, uid):
+                                        pending_archive_uids.remove(uid)
                             except (imaplib.IMAP4.abort, OSError):
                                 connection_dropped = True
                                 _close_imap_connection(mail)

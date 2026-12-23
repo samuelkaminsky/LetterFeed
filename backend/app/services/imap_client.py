@@ -152,7 +152,7 @@ def _find_archive_folder(mail: imaplib.IMAP4) -> str | None:
                 if attr_match
                 else set()
             )
-            if r"\noselect" in attrs:
+            if r"\noselect" in attrs or r"\nonexistent" in attrs:
                 continue
 
             name = parse_folder_name(folder_str)

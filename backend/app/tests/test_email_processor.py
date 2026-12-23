@@ -2600,6 +2600,17 @@ def test_find_archive_folder_skips_noselect_and_recognizes_all_attribute():
     )
     assert _find_archive_folder(mail_name_trap) == "Archives"
 
+    # Skips \NonExistent folders as well.
+    mail_nonexistent = MagicMock(spec=imaplib.IMAP4_SSL)
+    mail_nonexistent.list.return_value = (
+        "OK",
+        [
+            b'(\\NonExistent \\Archive) "/" "Archive"',
+            b'(\\HasNoChildren) "/" "Archives"',
+        ],
+    )
+    assert _find_archive_folder(mail_nonexistent) == "Archives"
+
 
 def test_process_emails_non_abort_archive_error_rolls_back_seen_and_records_sync_error(
     db_session: Session,
@@ -2858,3 +2869,115 @@ def test_recover_interrupted_archives_does_not_log_cleared_when_rollback_fails(c
     assert any(
         "Failed to roll back \\Seen flag" in rec.message for rec in caplog.records
     )
+
+
+def test_process_emails_archives_even_when_mark_seen_raises_non_abort_error(
+    db_session: Session,
+    caplog,
+):
+    r"""A non-abort IMAP4.error on STORE +FLAGS \Seen logs a warning and still archives."""
+    import logging
+
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                move_to_folder="Archive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="Seen Err NL", sender_emails=["se@example.com"]),
+        )
+        msg_bytes = (
+            b"From: se@example.com\r\n"
+            b"Subject: Seen Error\r\n"
+            b"Message-ID: <se-1>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+
+        def seen_error_uid(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"98"])
+            if command == "FETCH":
+                return ("OK", [(b"1 (UID 98 BODY[])", msg_bytes)])
+            if command == "STORE":
+                raise imaplib.IMAP4.error("cannot set flag")
+            if command == "MOVE":
+                return ("OK", [b"[COPYUID 1 98 10]"])
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1", "MOVE")
+        mock_mail.select.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = seen_error_uid
+
+        with (
+            caplog.at_level(logging.WARNING, logger="app.services.email_processor"),
+            patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail),
+        ):
+            process_emails(db_session)
+
+        assert call("MOVE", "98", '"Archive"') in mock_mail.uid.call_args_list
+        assert any(
+            "Failed to mark email uid=98 as read" in rec.message
+            for rec in caplog.records
+        )
+        assert get_sync_status().last_status == "success"
+    finally:
+        reset_sync_status()
+
+
+def test_recover_interrupted_archives_chunks_search_queries():
+    """_recover_interrupted_archives chunks UID SEARCH calls over a single connection."""
+    from app.services.email_processor import (
+        _HEADER_FETCH_BATCH_SIZE,
+        _recover_interrupted_archives,
+    )
+
+    settings = Settings(
+        id=1,
+        imap_server="imap.test.com",
+        imap_username="test",
+        imap_password="password",
+    )
+    uids = [str(i) for i in range(1, _HEADER_FETCH_BATCH_SIZE + 3)]
+    first_chunk = uids[:_HEADER_FETCH_BATCH_SIZE]
+    second_chunk = uids[_HEADER_FETCH_BATCH_SIZE:]
+
+    recovery_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    recovery_mail.uid.side_effect = lambda cmd, arg, *rest: (
+        ("OK", [b"1"])
+        if cmd == "SEARCH" and arg == f"UID {','.join(first_chunk)}"
+        else ("OK", [uids[-1].encode("ascii")])
+        if cmd == "SEARCH"
+        else ("OK", [b""])
+    )
+
+    with patch(
+        "app.services.email_processor._connect_to_imap_detailed",
+        return_value=(recovery_mail, None),
+    ) as mock_connect:
+        _recover_interrupted_archives(settings, "INBOX", uids)
+
+    assert mock_connect.call_count == 1
+    assert (
+        call("SEARCH", f"UID {','.join(first_chunk)}")
+        in recovery_mail.uid.call_args_list
+    )
+    assert (
+        call("SEARCH", f"UID {','.join(second_chunk)}")
+        in recovery_mail.uid.call_args_list
+    )
+    assert call("STORE", "1", "-FLAGS", "\\Seen") in recovery_mail.uid.call_args_list
+    assert (
+        call("STORE", uids[-1], "-FLAGS", "\\Seen") in recovery_mail.uid.call_args_list
+    )
+    recovery_mail.logout.assert_called_once()
