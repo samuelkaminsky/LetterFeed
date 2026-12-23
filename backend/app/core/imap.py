@@ -154,10 +154,11 @@ def advertises_capability(mail: imaplib.IMAP4, capability: str) -> bool:
         if isinstance(entry, (bytes, str)):
             tokens.extend(entry.split())
     normalized = _normalize_capabilities(tokens)
-    try:
-        mail.capabilities = tuple(sorted(normalized))
-    except (AttributeError, TypeError):
-        pass
+    if normalized:
+        try:
+            mail.capabilities = tuple(sorted(normalized))
+        except (AttributeError, TypeError):
+            pass
     return target in normalized
 
 

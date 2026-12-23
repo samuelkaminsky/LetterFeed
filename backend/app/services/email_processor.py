@@ -378,7 +378,7 @@ def _imap_response_status(result: object) -> tuple[str | None, object]:
     return None, result
 
 
-def _rollback_seen_flag(mail: imaplib.IMAP4, email_id: str) -> None:
+def _rollback_seen_flag(mail: imaplib.IMAP4, email_id: str) -> bool:
     r"""Best-effort rollback of \Seen so the next sync retries archiving."""
     try:
         status, response = _imap_response_status(
@@ -389,12 +389,15 @@ def _rollback_seen_flag(mail: imaplib.IMAP4, email_id: str) -> None:
                 f"Failed to roll back \\Seen flag on email uid={email_id} "
                 f"(status={status}, response={response})."
             )
+            return False
+        return True
     except (imaplib.IMAP4.abort, OSError):
         raise
     except Exception as exc:
         logger.warning(
             f"Failed to roll back \\Seen flag on email uid={email_id}: {exc}"
         )
+        return False
 
 
 def _recover_interrupted_archives(
@@ -432,10 +435,10 @@ def _recover_interrupted_archives(
         )
         for email_id in unique_ids:
             if email_id.encode("ascii") in found_uids:
-                _rollback_seen_flag(recovery_mail, email_id)
-                logger.info(
-                    f"Cleared \\Seen on email uid={email_id} in '{search_folder}' after interrupted archive so the next sync retries."
-                )
+                if _rollback_seen_flag(recovery_mail, email_id):
+                    logger.info(
+                        f"Cleared \\Seen on email uid={email_id} in '{search_folder}' after interrupted archive so the next sync retries."
+                    )
     except Exception as exc:
         logger.warning(
             f"Failed to recover interrupted archives for email uids={unique_ids} in '{search_folder}': {exc}"
@@ -559,8 +562,9 @@ def _process_single_email_detailed(
             else:
                 pending_newsletters.append(newsletter)
 
-            if not move_folder:
-                move_folder = newsletter.move_to_folder
+            nl_move = (newsletter.move_to_folder or "").strip()
+            if not move_folder and nl_move:
+                move_folder = nl_move
 
         if pending_newsletters:
             msg = _fetch_full_email(mail, email_id)
@@ -640,8 +644,12 @@ def _process_single_email_detailed(
             return False, created_count, created_newsletter_ids
 
         # Resolve the final archive folder destination
-        raw_move_folder = move_folder or settings.move_to_folder or detected_archive
-        final_move_folder = raw_move_folder.strip() if raw_move_folder else None
+        final_move_folder = (
+            move_folder
+            or (settings.move_to_folder or "").strip()
+            or (detected_archive or "").strip()
+            or None
+        )
         if not final_move_folder:
             logger.warning(
                 f"Could not archive email with uid={email_id} because no move folder is configured and no Archive folder was auto-detected."
@@ -1007,12 +1015,15 @@ def _process_emails_locked(db: Session) -> None:
                 try:
                     # Check if any newsletter, global setting, or auto-added sender path lacks a move folder.
                     # If so, auto-detect a server Archive folder once per sync.
+                    global_move_folder = (settings.move_to_folder or "").strip()
                     has_missing_move_folder = any(
                         not nl.keep_in_folder
-                        and not (nl.move_to_folder or settings.move_to_folder)
+                        and not (
+                            (nl.move_to_folder or "").strip() or global_move_folder
+                        )
                         for nl in newsletters_in_folder
                     ) or (
-                        not settings.move_to_folder
+                        not global_move_folder
                         and settings.auto_add_new_senders
                         and (
                             not newsletters_in_folder

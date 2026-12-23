@@ -384,3 +384,9 @@ def test_advertises_capability_multiline_and_uidplus():
     cached_uidplus_mail.capabilities = ("IMAP4REV1", "uidplus")
     assert advertises_uidplus(cached_uidplus_mail) is True
     cached_uidplus_mail.capability.assert_not_called()
+
+    empty_reply_mail = MagicMock()
+    empty_reply_mail.capabilities = ("IMAP4REV1",)
+    empty_reply_mail.capability.return_value = ("OK", [None])
+    assert advertises_capability(empty_reply_mail, "MOVE") is False
+    assert empty_reply_mail.capabilities == ("IMAP4REV1",)

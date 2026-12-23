@@ -2744,3 +2744,117 @@ def test_process_emails_batches_interrupted_archive_recovery_into_one_connection
         assert get_sync_status().last_status == "error"
     finally:
         reset_sync_status()
+
+
+def test_process_emails_whitespace_move_folder_falls_back(db_session: Session):
+    """Whitespace-only newsletter/global move_to_folder falls through to the next destination."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        # Whitespace-only per-newsletter move_to_folder falls back to global move_to_folder.
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                search_folder="INBOX",
+                move_to_folder="GlobalArchive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(
+                name="Blank Move NL",
+                sender_emails=["bm@example.com"],
+                move_to_folder="   ",
+            ),
+        )
+        msg_1 = (
+            b"From: bm@example.com\r\n"
+            b"Subject: Fallback Global\r\n"
+            b"Message-ID: <bm-1>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1", "MOVE")
+        mock_mail.select.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = _make_uid_mock(
+            fetch_payload=msg_1, search_uids=b"96"
+        )
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert call("MOVE", "96", '"GlobalArchive"') in mock_mail.uid.call_args_list
+        assert get_sync_status().last_status == "success"
+
+        # Whitespace-only global move_to_folder triggers auto-detect and uses detected Archive.
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                search_folder="INBOX",
+                move_to_folder="   ",
+                mark_as_read=True,
+            ),
+        )
+        msg_2 = (
+            b"From: bm@example.com\r\n"
+            b"Subject: Fallback Auto\r\n"
+            b"Message-ID: <bm-2>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+        mock_mail.uid.reset_mock()
+        mock_mail.list.return_value = (
+            "OK",
+            [b'(\\HasNoChildren \\Archive) "/" "AutoArchive"'],
+        )
+        mock_mail.uid.side_effect = _make_uid_mock(
+            fetch_payload=msg_2, search_uids=b"97"
+        )
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert call("MOVE", "97", '"AutoArchive"') in mock_mail.uid.call_args_list
+        assert get_sync_status().last_status == "success"
+    finally:
+        reset_sync_status()
+
+
+def test_recover_interrupted_archives_does_not_log_cleared_when_rollback_fails(caplog):
+    r"""_recover_interrupted_archives omits 'Cleared \Seen' INFO log if rollback returns NO."""
+    import logging
+
+    from app.services.email_processor import _recover_interrupted_archives
+
+    settings = Settings(
+        id=1,
+        imap_server="imap.test.com",
+        imap_username="test",
+        imap_password="password",
+    )
+    recovery_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+    recovery_mail.uid.side_effect = lambda cmd, *a: (
+        ("OK", [b"88"]) if cmd == "SEARCH" else ("NO", [b"Cannot update flags"])
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger="app.services.email_processor"),
+        patch(
+            "app.services.email_processor._connect_to_imap_detailed",
+            return_value=(recovery_mail, None),
+        ),
+    ):
+        _recover_interrupted_archives(settings, "INBOX", ["88"])
+
+    assert call("STORE", "88", "-FLAGS", "\\Seen") in recovery_mail.uid.call_args_list
+    assert not any("Cleared \\Seen" in rec.message for rec in caplog.records)
+    assert any(
+        "Failed to roll back \\Seen flag" in rec.message for rec in caplog.records
+    )
