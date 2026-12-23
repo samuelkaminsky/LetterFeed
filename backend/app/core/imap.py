@@ -147,16 +147,23 @@ def advertises_capability(mail: imaplib.IMAP4, capability: str) -> bool:
     except Exception as e:
         logger.debug(f"Failed to refresh IMAP capabilities: {e}")
         return False
-    if typ != "OK" or not data or not data[0]:
+    if typ != "OK" or not data:
         return False
-    first = data[0]
-    tokens = first.split() if isinstance(first, (bytes, str)) else ()
+    tokens: list[str | bytes] = []
+    for entry in data:
+        if isinstance(entry, (bytes, str)):
+            tokens.extend(entry.split())
     return target in _normalize_capabilities(tokens)
 
 
 def advertises_move(mail: imaplib.IMAP4) -> bool:
     """Check whether the IMAP server advertises RFC 6851 MOVE support."""
     return advertises_capability(mail, "MOVE")
+
+
+def advertises_uidplus(mail: imaplib.IMAP4) -> bool:
+    """Check whether the IMAP server advertises RFC 4315 UIDPLUS support."""
+    return advertises_capability(mail, "UIDPLUS")
 
 
 def send_client_id(mail: imaplib.IMAP4) -> None:

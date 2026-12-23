@@ -137,7 +137,7 @@ def _find_archive_folder(mail: imaplib.IMAP4) -> str | None:
             logger.warning(f"Failed to list IMAP folders for auto-detection: {status}")
             return None
 
-        archive_candidates: list[str] = []
+        archive_candidates: list[tuple[int, str]] = []
         for folder in folders:
             if not isinstance(folder, bytes):
                 continue
@@ -146,31 +146,39 @@ def _find_archive_folder(mail: imaplib.IMAP4) -> str | None:
             except Exception:
                 continue
 
+            attr_match = re.match(r"^\(([^)]*)\)", folder_str.strip())
+            attrs = (
+                {tok.lower() for tok in attr_match.group(1).split()}
+                if attr_match
+                else set()
+            )
+            if r"\noselect" in attrs:
+                continue
+
             name = parse_folder_name(folder_str)
             if not name:
                 continue
 
             # Standard special-use flag check (\Archive)
-            if r"\Archive" in folder_str:
+            if r"\archive" in attrs:
                 return name
 
             name_lower = name.lower()
             # Prioritize exact matches
             if name_lower == "archive":
                 return name
-            elif name_lower in [
-                "archives",
-                "archived",
-                "all mail",
-                "gmail/all mail",
-                "[gmail]/all mail",
-            ]:
-                archive_candidates.append(name)
+            elif name_lower in ("archives", "archived"):
+                archive_candidates.append((0, name))
+            elif (
+                name_lower in ("all mail", "gmail/all mail", "[gmail]/all mail")
+                or r"\all" in attrs
+            ):
+                archive_candidates.append((1, name))
 
         if archive_candidates:
-            # Prioritize candidates containing "archive" over "all mail"
-            archive_candidates.sort(key=lambda x: 0 if "archive" in x.lower() else 1)
-            return archive_candidates[0]
+            # Prioritize "archives"/"archived" candidates over "all mail" / \All
+            archive_candidates.sort(key=lambda item: item[0])
+            return archive_candidates[0][1]
 
     except Exception as e:
         logger.warning(f"Error auto-detecting Archive folder: {e}", exc_info=True)

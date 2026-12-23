@@ -1979,3 +1979,707 @@ def test_backfill_mid_session_imap_errors_return_502_with_headers(
         for header, value in SECURITY_HEADERS.items():
             assert resp.headers[header] == value
         assert mock_mail.logout.call_count == 1, f"{label} endpoint did not close IMAP"
+
+
+def test_process_emails_failed_move_rolls_back_seen_and_records_sync_error(
+    db_session: Session,
+):
+    r"""A non-OK UID MOVE rolls back \Seen, records a sync error, and never copies/expunges."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                move_to_folder="Archive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="Move Fail NL", sender_emails=["mf@example.com"]),
+        )
+        msg_bytes = (
+            b"From: mf@example.com\r\n"
+            b"Subject: Fail Move\r\n"
+            b"Message-ID: <move-fail-1>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1", "MOVE")
+        mock_mail.select.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = _make_uid_mock(
+            fetch_payload=msg_bytes,
+            search_uids=b"50",
+            move_status=("NO", [b"Cannot move"]),
+        )
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert call("STORE", "50", "+FLAGS", "\\Seen") in mock_mail.uid.call_args_list
+        assert call("MOVE", "50", '"Archive"') in mock_mail.uid.call_args_list
+        assert call("STORE", "50", "-FLAGS", "\\Seen") in mock_mail.uid.call_args_list
+        assert not any(c.args[0] == "COPY" for c in mock_mail.uid.call_args_list)
+        mock_mail.expunge.assert_not_called()
+        status = get_sync_status()
+        assert status.last_status == "error"
+        assert "Failed to move email uid=50" in (status.last_error or "")
+    finally:
+        reset_sync_status()
+
+
+def test_process_emails_failed_copy_rolls_back_seen_and_records_sync_error(
+    db_session: Session,
+):
+    r"""A non-OK UID COPY rolls back \Seen, records a sync error, and never flags \Deleted."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                move_to_folder="Archive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="Copy Fail NL", sender_emails=["cf@example.com"]),
+        )
+        msg_bytes = (
+            b"From: cf@example.com\r\n"
+            b"Subject: Fail Copy\r\n"
+            b"Message-ID: <copy-fail-1>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1",)
+        mock_mail.capability.return_value = ("OK", [b"IMAP4REV1"])
+        mock_mail.select.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = _make_uid_mock(
+            fetch_payload=msg_bytes,
+            search_uids=b"51",
+            copy_status=("NO", [b"[TRYCREATE] No such mailbox"]),
+        )
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert call("STORE", "51", "+FLAGS", "\\Seen") in mock_mail.uid.call_args_list
+        assert call("COPY", "51", '"Archive"') in mock_mail.uid.call_args_list
+        assert call("STORE", "51", "-FLAGS", "\\Seen") in mock_mail.uid.call_args_list
+        assert (
+            call("STORE", "51", "+FLAGS", "\\Deleted")
+            not in mock_mail.uid.call_args_list
+        )
+        mock_mail.expunge.assert_not_called()
+        status = get_sync_status()
+        assert status.last_status == "error"
+        assert "Failed to copy email uid=51" in (status.last_error or "")
+    finally:
+        reset_sync_status()
+
+
+def test_process_emails_failed_delete_flag_rolls_back_seen_and_records_sync_error(
+    db_session: Session,
+):
+    r"""A non-OK STORE +FLAGS \Deleted after COPY rolls back \Seen and skips EXPUNGE."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                move_to_folder="Archive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="Del Fail NL", sender_emails=["df@example.com"]),
+        )
+        msg_bytes = (
+            b"From: df@example.com\r\n"
+            b"Subject: Fail Del\r\n"
+            b"Message-ID: <del-fail-1>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+
+        def fake_uid(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"52"])
+            if command == "FETCH":
+                return ("OK", [(b"1 (UID 52 BODY[])", msg_bytes)])
+            if command == "COPY":
+                return ("OK", [b"[COPYUID 1 52 10]"])
+            if command == "STORE" and args == ("52", "+FLAGS", "\\Deleted"):
+                return ("NO", [b"Read-only or permission denied"])
+            if command == "STORE":
+                return ("OK", [b""])
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1",)
+        mock_mail.capability.return_value = ("OK", [b"IMAP4REV1"])
+        mock_mail.select.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = fake_uid
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert call("COPY", "52", '"Archive"') in mock_mail.uid.call_args_list
+        assert (
+            call("STORE", "52", "+FLAGS", "\\Deleted") in mock_mail.uid.call_args_list
+        )
+        assert call("STORE", "52", "-FLAGS", "\\Seen") in mock_mail.uid.call_args_list
+        mock_mail.expunge.assert_not_called()
+        status = get_sync_status()
+        assert status.last_status == "error"
+        assert "Failed to flag email uid=52" in (status.last_error or "")
+    finally:
+        reset_sync_status()
+
+
+def test_process_emails_uses_uidplus_expunge_and_falls_back_on_error(
+    db_session: Session,
+):
+    """UIDPLUS triggers per-message UID EXPUNGE without folder expunge; failure falls back."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                move_to_folder="Archive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="UIDPLUS NL", sender_emails=["up@example.com"]),
+        )
+        msg_1 = (
+            b"From: up@example.com\r\n"
+            b"Subject: One\r\n"
+            b"Message-ID: <up-1>\r\n\r\n"
+            b"<p>One</p>"
+        )
+
+        def fake_uid_ok(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"60"])
+            if command == "FETCH":
+                return ("OK", [(b"1 (UID 60 BODY[])", msg_1)])
+            if command in ("COPY", "STORE", "EXPUNGE"):
+                return ("OK", [b""])
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1", "UIDPLUS")
+        mock_mail.select.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = fake_uid_ok
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert imaplib.Commands["EXPUNGE"] == ("SELECTED",)
+        assert call("EXPUNGE", "60") in mock_mail.uid.call_args_list
+        mock_mail.expunge.assert_not_called()
+        assert get_sync_status().last_status == "success"
+
+        # Now test UID EXPUNGE returning NO -> falls back to folder-level expunge().
+        msg_2 = (
+            b"From: up@example.com\r\n"
+            b"Subject: Two\r\n"
+            b"Message-ID: <up-2>\r\n\r\n"
+            b"<p>Two</p>"
+        )
+
+        def fake_uid_fail_expunge(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"61"])
+            if command == "FETCH":
+                return ("OK", [(b"1 (UID 61 BODY[])", msg_2)])
+            if command == "EXPUNGE":
+                return ("NO", [b"UID EXPUNGE failed"])
+            if command in ("COPY", "STORE"):
+                return ("OK", [b""])
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        mock_mail.uid.reset_mock()
+        mock_mail.expunge.reset_mock()
+        mock_mail.expunge.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = fake_uid_fail_expunge
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert call("EXPUNGE", "61") in mock_mail.uid.call_args_list
+        mock_mail.expunge.assert_called_once()
+        assert get_sync_status().last_status == "success"
+    finally:
+        reset_sync_status()
+
+
+def test_process_emails_expunges_in_finally_and_handles_non_ok_expunge(
+    db_session: Session,
+):
+    r"""Folder EXPUNGE runs in finally after a mid-batch error and rolls back \Seen on non-OK."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                move_to_folder="Archive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="Expunge NL", sender_emails=["exp@example.com"]),
+        )
+        msg_1 = (
+            b"From: exp@example.com\r\n"
+            b"Subject: First\r\n"
+            b"Message-ID: <exp-1>\r\n\r\n"
+            b"<p>First</p>"
+        )
+
+        # Scenario A: first email queued, second raises a non-connection error -> expunge still runs.
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1",)
+        mock_mail.capability.return_value = ("OK", [b"IMAP4REV1"])
+        mock_mail.select.return_value = ("OK", [b"2"])
+        mock_mail.expunge.return_value = ("OK", [b"1"])
+
+        def fake_uid_batch(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"70 71"])
+            if command == "FETCH":
+                if args[0] == "70,71":
+                    return ("OK", [(b"1 (UID 70 BODY[])", msg_1)])
+                return ("OK", [(b"1 (UID 70 BODY[])", msg_1)])
+            if command in ("COPY", "STORE"):
+                return ("OK", [b""])
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        mock_mail.uid.side_effect = fake_uid_batch
+
+        from app.services.email_processor import (
+            _process_single_email_detailed as real_process,
+        )
+
+        call_idx = {"n": 0}
+
+        def flaky_process(*args, **kwargs):
+            call_idx["n"] += 1
+            if call_idx["n"] == 2:
+                raise RuntimeError("unexpected boom on second email")
+            return real_process(*args, **kwargs)
+
+        with (
+            patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail),
+            patch(
+                "app.services.email_processor._process_single_email_detailed",
+                side_effect=flaky_process,
+            ),
+        ):
+            process_emails(db_session)
+
+        mock_mail.expunge.assert_called_once()
+        status = get_sync_status()
+        assert status.last_status == "error"
+        assert "unexpected boom" in (status.last_error or "")
+
+        # Scenario B: mail.expunge() returns NO -> records sync error and rolls back \Seen.
+        msg_2 = (
+            b"From: exp@example.com\r\n"
+            b"Subject: Second\r\n"
+            b"Message-ID: <exp-2>\r\n\r\n"
+            b"<p>Second</p>"
+        )
+        mock_mail.uid.reset_mock()
+        mock_mail.expunge.reset_mock()
+        mock_mail.expunge.return_value = ("NO", [b"Expunge refused"])
+        mock_mail.uid.side_effect = _make_uid_mock(
+            fetch_payload=msg_2, search_uids=b"72"
+        )
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        mock_mail.expunge.assert_called_once()
+        assert call("STORE", "72", "-FLAGS", "\\Seen") in mock_mail.uid.call_args_list
+        status = get_sync_status()
+        assert status.last_status == "error"
+        assert "Failed to expunge deleted emails" in (status.last_error or "")
+    finally:
+        reset_sync_status()
+
+
+def test_process_emails_recovers_seen_after_interrupted_archive(db_session: Session):
+    r"""After IMAP4.abort post-\Seen, recovery clears \Seen only if the UID is still in folder."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                move_to_folder="Archive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="Abort NL", sender_emails=["ab@example.com"]),
+        )
+        msg_still_there = (
+            b"From: ab@example.com\r\n"
+            b"Subject: Still There\r\n"
+            b"Message-ID: <ab-1>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+
+        # Case 1: UID 80 is still present in INBOX after abort -> rollback \Seen.
+        dropping_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        dropping_mail.capabilities = ("IMAP4REV1", "MOVE")
+
+        def dropping_uid(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"80"])
+            if command == "FETCH":
+                return ("OK", [(b"1 (UID 80 BODY[])", msg_still_there)])
+            if command == "STORE":
+                return ("OK", [b""])
+            if command == "MOVE":
+                raise imaplib.IMAP4.abort("connection lost during MOVE")
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        dropping_mail.uid.side_effect = dropping_uid
+
+        recovery_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        recovery_mail.uid.side_effect = lambda cmd, *a: (
+            ("OK", [b"80"]) if cmd == "SEARCH" else ("OK", [b""])
+        )
+
+        with patch(
+            "app.services.email_processor._connect_to_imap_detailed",
+            side_effect=[(dropping_mail, None), (recovery_mail, None)],
+        ):
+            process_emails(db_session)
+
+        assert call("SEARCH", "UID 80") in recovery_mail.uid.call_args_list
+        assert (
+            call("STORE", "80", "-FLAGS", "\\Seen") in recovery_mail.uid.call_args_list
+        )
+        assert get_sync_status().last_status == "error"
+
+        # Case 2: UID 81 is already gone from INBOX after abort -> do not rollback \Seen.
+        msg_gone = (
+            b"From: ab@example.com\r\n"
+            b"Subject: Gone\r\n"
+            b"Message-ID: <ab-2>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+
+        def dropping_uid_2(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"81"])
+            if command == "FETCH":
+                return ("OK", [(b"1 (UID 81 BODY[])", msg_gone)])
+            if command == "STORE":
+                return ("OK", [b""])
+            if command == "MOVE":
+                raise imaplib.IMAP4.abort("connection lost after server moved")
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        dropping_mail_2 = MagicMock(spec=imaplib.IMAP4_SSL)
+        dropping_mail_2.capabilities = ("IMAP4REV1", "MOVE")
+        dropping_mail_2.uid.side_effect = dropping_uid_2
+
+        recovery_mail_2 = MagicMock(spec=imaplib.IMAP4_SSL)
+        recovery_mail_2.uid.side_effect = lambda cmd, *a: (
+            ("OK", [b""]) if cmd == "SEARCH" else ("OK", [b""])
+        )
+
+        with patch(
+            "app.services.email_processor._connect_to_imap_detailed",
+            side_effect=[(dropping_mail_2, None), (recovery_mail_2, None)],
+        ):
+            process_emails(db_session)
+
+        assert call("SEARCH", "UID 81") in recovery_mail_2.uid.call_args_list
+        assert not any(c.args[0] == "STORE" for c in recovery_mail_2.uid.call_args_list)
+    finally:
+        reset_sync_status()
+
+
+def test_process_emails_skips_same_folder_archive(db_session: Session):
+    """Archiving is skipped when destination matches source folder (case-insensitive)."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                search_folder="INBOX",
+                move_to_folder="inbox",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="Same Folder NL", sender_emails=["sf@example.com"]),
+        )
+        msg_bytes = (
+            b"From: sf@example.com\r\n"
+            b"Subject: Keep Safe\r\n"
+            b"Message-ID: <sf-1>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1", "MOVE")
+        mock_mail.select.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = _make_uid_mock(
+            fetch_payload=msg_bytes, search_uids=b"90"
+        )
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert not any(
+            c.args[0] in ("MOVE", "COPY") for c in mock_mail.uid.call_args_list
+        )
+        assert (
+            call("STORE", "90", "+FLAGS", "\\Deleted")
+            not in mock_mail.uid.call_args_list
+        )
+        mock_mail.expunge.assert_not_called()
+        assert get_sync_status().last_status == "success"
+    finally:
+        reset_sync_status()
+
+
+def test_find_archive_folder_skips_noselect_and_recognizes_all_attribute():
+    r"""_find_archive_folder skips \Noselect and treats \All as lower priority than \Archive."""
+    from app.services.imap_client import _find_archive_folder
+
+    # Skips \Noselect "Archive" and selects localized \All folder.
+    mail_all = MagicMock(spec=imaplib.IMAP4_SSL)
+    mail_all.list.return_value = (
+        "OK",
+        [
+            b'(\\Noselect \\Archive) "/" "Archive"',
+            b'(\\HasNoChildren \\All) "/" "[Gmail]/Todos"',
+        ],
+    )
+    assert _find_archive_folder(mail_all) == "[Gmail]/Todos"
+
+    # Prefers "Archives" over localized \All folder.
+    mail_prefers_archives = MagicMock(spec=imaplib.IMAP4_SSL)
+    mail_prefers_archives.list.return_value = (
+        "OK",
+        [
+            b'(\\HasNoChildren \\All) "/" "[Gmail]/Todos"',
+            b'(\\HasNoChildren) "/" "Archives"',
+        ],
+    )
+    assert _find_archive_folder(mail_prefers_archives) == "Archives"
+
+    # Prefers \Archive immediately over \All and "Archives".
+    mail_prefers_special = MagicMock(spec=imaplib.IMAP4_SSL)
+    mail_prefers_special.list.return_value = (
+        "OK",
+        [
+            b'(\\HasNoChildren \\All) "/" "[Gmail]/Todos"',
+            b'(\\HasNoChildren) "/" "Archives"',
+            b'(\\HasNoChildren \\Archive) "/" "My Vault"',
+        ],
+    )
+    assert _find_archive_folder(mail_prefers_special) == "My Vault"
+
+    # Ignores \Archive substring inside mailbox name when attribute is absent.
+    mail_name_trap = MagicMock(spec=imaplib.IMAP4_SSL)
+    mail_name_trap.list.return_value = (
+        "OK",
+        [
+            b'(\\HasNoChildren) "/" "Notes\\Archive"',
+            b'(\\HasNoChildren) "/" "Archives"',
+        ],
+    )
+    assert _find_archive_folder(mail_name_trap) == "Archives"
+
+
+def test_process_emails_non_abort_archive_error_rolls_back_seen_and_records_sync_error(
+    db_session: Session,
+):
+    r"""A non-abort IMAP4.error during UID MOVE rolls back \Seen and records a sync error."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                move_to_folder="Archive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="Err Move NL", sender_emails=["em@example.com"]),
+        )
+        msg_bytes = (
+            b"From: em@example.com\r\n"
+            b"Subject: Move Error\r\n"
+            b"Message-ID: <em-1>\r\n\r\n"
+            b"<p>Body</p>"
+        )
+
+        def erroring_uid(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"95"])
+            if command == "FETCH":
+                return ("OK", [(b"1 (UID 95 BODY[])", msg_bytes)])
+            if command == "STORE":
+                return ("OK", [b""])
+            if command == "MOVE":
+                raise imaplib.IMAP4.error("server rejected MOVE")
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        mock_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        mock_mail.capabilities = ("IMAP4REV1", "MOVE")
+        mock_mail.select.return_value = ("OK", [b"1"])
+        mock_mail.uid.side_effect = erroring_uid
+
+        with patch("app.core.imap.imaplib.IMAP4_SSL", return_value=mock_mail):
+            process_emails(db_session)
+
+        assert call("STORE", "95", "+FLAGS", "\\Seen") in mock_mail.uid.call_args_list
+        assert call("MOVE", "95", '"Archive"') in mock_mail.uid.call_args_list
+        assert call("STORE", "95", "-FLAGS", "\\Seen") in mock_mail.uid.call_args_list
+        status = get_sync_status()
+        assert status.last_status == "error"
+        assert "Failed to archive email uid=95" in (status.last_error or "")
+        assert "server rejected MOVE" in (status.last_error or "")
+    finally:
+        reset_sync_status()
+
+
+def test_process_emails_batches_interrupted_archive_recovery_into_one_connection(
+    db_session: Session,
+):
+    r"""Multiple pending archive UIDs share one recovery connection and SEARCH command."""
+    from app.core.sync_status import get_sync_status, reset_sync_status
+
+    reset_sync_status()
+    try:
+        create_or_update_settings(
+            db_session,
+            SettingsCreate(
+                imap_server="imap.test.com",
+                imap_username="test",
+                imap_password="password",
+                move_to_folder="Archive",
+                mark_as_read=True,
+            ),
+        )
+        create_newsletter(
+            db_session,
+            NewsletterCreate(name="Batch Rec NL", sender_emails=["br@example.com"]),
+        )
+        msg_1 = (
+            b"From: br@example.com\r\n"
+            b"Subject: First\r\n"
+            b"Message-ID: <br-1>\r\n\r\n"
+            b"<p>First</p>"
+        )
+        msg_2 = (
+            b"From: br@example.com\r\n"
+            b"Subject: Second\r\n"
+            b"Message-ID: <br-2>\r\n\r\n"
+            b"<p>Second</p>"
+        )
+
+        dropping_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        dropping_mail.capabilities = ("IMAP4REV1",)
+        dropping_mail.capability.return_value = ("OK", [b"IMAP4REV1"])
+
+        def dropping_uid(command: str, *args: str):
+            if command == "SEARCH":
+                return ("OK", [b"82 83"])
+            if command == "FETCH":
+                if args[0] == "82,83":
+                    return (
+                        "OK",
+                        [
+                            (b"1 (UID 82 BODY[])", msg_1),
+                            (b"2 (UID 83 BODY[])", msg_2),
+                        ],
+                    )
+                payload = msg_1 if args[0] == "82" else msg_2
+                return ("OK", [(f"1 (UID {args[0]} BODY[])".encode(), payload)])
+            if command in ("COPY", "STORE"):
+                return ("OK", [b""])
+            raise AssertionError(f"Unexpected UID command: {command!r} {args!r}")
+
+        dropping_mail.uid.side_effect = dropping_uid
+        dropping_mail.expunge.side_effect = imaplib.IMAP4.abort("dropped on expunge")
+
+        recovery_mail = MagicMock(spec=imaplib.IMAP4_SSL)
+        recovery_mail.uid.side_effect = lambda cmd, *a: (
+            ("OK", [b"82"]) if cmd == "SEARCH" else ("OK", [b""])
+        )
+
+        with patch(
+            "app.services.email_processor._connect_to_imap_detailed",
+            side_effect=[(dropping_mail, None), (recovery_mail, None)],
+        ) as mock_connect:
+            process_emails(db_session)
+
+        assert mock_connect.call_count == 2
+        assert call("SEARCH", "UID 82,83") in recovery_mail.uid.call_args_list
+        assert (
+            call("STORE", "82", "-FLAGS", "\\Seen") in recovery_mail.uid.call_args_list
+        )
+        assert (
+            call("STORE", "83", "-FLAGS", "\\Seen")
+            not in recovery_mail.uid.call_args_list
+        )
+        recovery_mail.logout.assert_called_once()
+        assert get_sync_status().last_status == "error"
+    finally:
+        reset_sync_status()

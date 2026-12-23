@@ -10,6 +10,7 @@ from app.core.imap import (
     _test_imap_connection,
     advertises_capability,
     advertises_move,
+    advertises_uidplus,
     get_folders,
     open_imap_connection,
     parse_imap_host_port,
@@ -360,3 +361,25 @@ def test_settings_imap_port_and_starttls_crud_and_validation(db_session: Session
     fetched = get_settings(db_session)
     assert fetched.imap_port == 993
     assert fetched.imap_use_starttls is False
+
+
+def test_advertises_capability_multiline_and_uidplus():
+    """Detect capabilities across multi-line CAPABILITY responses and detect UIDPLUS."""
+    multiline_mail = MagicMock()
+    multiline_mail.capabilities = ("IMAP4REV1",)
+    multiline_mail.capability.return_value = (
+        "OK",
+        [b"IMAP4rev1 IDLE", b"UIDPLUS MOVE"],
+    )
+    assert advertises_capability(multiline_mail, "MOVE") is True
+    assert advertises_uidplus(multiline_mail) is True
+
+    no_uidplus_mail = MagicMock()
+    no_uidplus_mail.capabilities = ("IMAP4REV1",)
+    no_uidplus_mail.capability.return_value = ("OK", [b"IMAP4rev1 IDLE"])
+    assert advertises_uidplus(no_uidplus_mail) is False
+
+    cached_uidplus_mail = MagicMock()
+    cached_uidplus_mail.capabilities = ("IMAP4REV1", "uidplus")
+    assert advertises_uidplus(cached_uidplus_mail) is True
+    cached_uidplus_mail.capability.assert_not_called()
