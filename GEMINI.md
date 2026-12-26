@@ -42,7 +42,10 @@
 - Pay close attention to mocks and fixtures at the top of existing test files; they show how dependencies are isolated in tests.
 
 ## Git Repo
-- The main branch is `master`.
+- The default branch is `master` and is protected by a ruleset requiring PRs and passing `backend` and `frontend` CI checks (pushes to `master` auto-publish Docker images to GHCR and deploy via Watchtower).
+- Develop on a feature branch and open a pull request against `master` using the `github` plugin (`gh`).
+- Verify CI status (`gh pr checks`) and inspect failed logs (`gh run view --log-failed`) before finishing a PR.
+- Prefer squash merges (`gh pr merge --squash --delete-branch` or `--auto --squash --delete-branch`).
 
 ## Backend
 
