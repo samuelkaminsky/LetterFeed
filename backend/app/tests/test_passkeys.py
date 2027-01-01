@@ -14,10 +14,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.core.passkeys import (
-    _pending_challenges,
+    _pending_authentication_challenges,
+    _pending_registration_challenges,
     encode_base64url,
 )
+from app.crud.passkeys import ensure_webauthn_user_id
 from app.crud.settings import create_or_update_settings
+from app.models.settings import Settings as SettingsModel
 from app.schemas.settings import SettingsCreate
 
 TEST_ORIGIN = "http://localhost:3000"
@@ -358,8 +361,8 @@ def test_passkey_challenge_replay_and_expiry_rejected(
         "/auth/passkeys/login/options", headers={"Origin": TEST_ORIGIN}
     ).json()
     cid = exp_opts["challenge_id"]
-    record = _pending_challenges[cid]
-    _pending_challenges[cid] = type(record)(
+    record = _pending_authentication_challenges[cid]
+    _pending_authentication_challenges[cid] = type(record)(
         challenge=record.challenge,
         kind=record.kind,
         rp_id=record.rp_id,
@@ -472,3 +475,203 @@ def test_passkey_production_rp_id_derived_from_cors_origins(
         )
         assert res.status_code == 200
         assert res.json()["rp_id"] == "letterfeed.samkaminsky.com"
+
+
+def test_passkey_sign_count_zero_allowed_and_rollback_rejected(
+    client: TestClient, db_session: Session
+):
+    """Synced passkeys (0 -> 0) succeed, while sign_count rollback (5 -> 5/4) is rejected."""
+    headers = _enable_auth(db_session, client)
+    _, private_key, credential_id = _register_passkey(
+        client, headers, name="Synced Key"
+    )
+
+    # Consecutive sign_count=0 logins (standard for synced passkeys) succeed
+    for _ in range(2):
+        opts = client.post(
+            "/auth/passkeys/login/options", headers={"Origin": TEST_ORIGIN}
+        ).json()
+        assertion = _make_authentication_credential(
+            challenge_b64url=opts["options"]["challenge"],
+            private_key=private_key,
+            credential_id=credential_id,
+            sign_count=0,
+        )
+        res = client.post(
+            "/auth/passkeys/login/verify",
+            json={"challenge_id": opts["challenge_id"], "credential": assertion},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert res.status_code == 200
+
+    # Advancing sign_count to 5 succeeds
+    opts_advance = client.post(
+        "/auth/passkeys/login/options", headers={"Origin": TEST_ORIGIN}
+    ).json()
+    assert (
+        client.post(
+            "/auth/passkeys/login/verify",
+            json={
+                "challenge_id": opts_advance["challenge_id"],
+                "credential": _make_authentication_credential(
+                    challenge_b64url=opts_advance["options"]["challenge"],
+                    private_key=private_key,
+                    credential_id=credential_id,
+                    sign_count=5,
+                ),
+            },
+            headers={"Origin": TEST_ORIGIN},
+        ).status_code
+        == 200
+    )
+
+    # Stale (5) or rolled-back (4) sign_count is rejected with 401
+    for bad_count in (5, 4):
+        opts_bad = client.post(
+            "/auth/passkeys/login/options", headers={"Origin": TEST_ORIGIN}
+        ).json()
+        res_bad = client.post(
+            "/auth/passkeys/login/verify",
+            json={
+                "challenge_id": opts_bad["challenge_id"],
+                "credential": _make_authentication_credential(
+                    challenge_b64url=opts_bad["options"]["challenge"],
+                    private_key=private_key,
+                    credential_id=credential_id,
+                    sign_count=bad_count,
+                ),
+            },
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert res_bad.status_code == 401
+
+
+def test_passkey_duplicate_registration_returns_409_and_cross_kind_rejected(
+    client: TestClient, db_session: Session
+):
+    """Duplicate credential ID returns 409 and cross-kind challenge IDs are rejected."""
+    headers = _enable_auth(db_session, client)
+
+    opts1 = client.post("/auth/passkeys/register/options", headers=headers).json()
+    cred1, private_key, credential_id = _make_registration_credential(
+        challenge_b64url=opts1["options"]["challenge"]
+    )
+    assert (
+        client.post(
+            "/auth/passkeys/register/verify",
+            json={"challenge_id": opts1["challenge_id"], "credential": cred1},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+
+    # Re-registering the exact same credential_id against a fresh challenge returns 409
+    opts2 = client.post("/auth/passkeys/register/options", headers=headers).json()
+    rp_id_hash = hashlib.sha256(TEST_RP_ID.encode("utf-8")).digest()
+    cose_pub = _cose_es256_public_key(private_key)
+    auth_data = (
+        rp_id_hash
+        + bytes([0x41 | 0x04])
+        + struct.pack("!I", 0)
+        + uuid.UUID(ICLOUD_AAGUID).bytes
+        + struct.pack("!H", len(credential_id))
+        + credential_id
+        + cose_pub
+    )
+    dup_cred = {
+        "id": encode_base64url(credential_id),
+        "rawId": encode_base64url(credential_id),
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": encode_base64url(
+                json.dumps(
+                    {
+                        "type": "webauthn.create",
+                        "challenge": opts2["options"]["challenge"],
+                        "origin": TEST_ORIGIN,
+                        "crossOrigin": False,
+                    }
+                ).encode("utf-8")
+            ),
+            "attestationObject": encode_base64url(
+                cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth_data})
+            ),
+        },
+        "clientExtensionResults": {},
+    }
+    dup_res = client.post(
+        "/auth/passkeys/register/verify",
+        json={"challenge_id": opts2["challenge_id"], "credential": dup_cred},
+        headers=headers,
+    )
+    assert dup_res.status_code == 409
+
+    # Cross-kind misuse: registration challenge submitted to login verify -> 401
+    reg_opts = client.post("/auth/passkeys/register/options", headers=headers).json()
+    assertion = _make_authentication_credential(
+        challenge_b64url=reg_opts["options"]["challenge"],
+        private_key=private_key,
+        credential_id=credential_id,
+        sign_count=1,
+    )
+    cross_res = client.post(
+        "/auth/passkeys/login/verify",
+        json={"challenge_id": reg_opts["challenge_id"], "credential": assertion},
+        headers={"Origin": TEST_ORIGIN},
+    )
+    assert cross_res.status_code == 401
+    # Registration challenge was untouched in its own separate store
+    assert reg_opts["challenge_id"] in _pending_registration_challenges
+
+
+def test_passkey_login_rate_limiting_and_options_isolation(
+    client: TestClient, db_session: Session
+):
+    """Failed passkey verifications trigger 429 and options requests are bounded per IP."""
+    from app.core.passkeys import clear_webauthn_challenges
+
+    headers = _enable_auth(db_session, client)
+    _register_passkey(client, headers, name="Rate Limit Key")
+
+    # 30 /login/options requests succeed; the 31st from the same IP is rate-limited (429)
+    for _ in range(30):
+        opt_res = client.post(
+            "/auth/passkeys/login/options",
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert opt_res.status_code == 200
+    throttled = client.post(
+        "/auth/passkeys/login/options",
+        headers={"Origin": TEST_ORIGIN},
+    )
+    assert throttled.status_code == 429
+
+    # Reset options rate limiter and test failed login verification lockout (10 -> 429)
+    clear_webauthn_challenges()
+    for _ in range(10):
+        res = client.post(
+            "/auth/passkeys/login/verify",
+            json={"challenge_id": "invalid-challenge", "credential": {"id": "abc"}},
+            headers={"Origin": TEST_ORIGIN},
+        )
+        assert res.status_code == 401
+
+    locked = client.post(
+        "/auth/passkeys/login/verify",
+        json={"challenge_id": "invalid-challenge", "credential": {"id": "abc"}},
+        headers={"Origin": TEST_ORIGIN},
+    )
+    assert locked.status_code == 429
+
+
+def test_ensure_webauthn_user_id_backfills_upgraded_settings_row(db_session: Session):
+    """Upgraded settings rows with NULL webauthn_user_id receive one stable Base64URL ID."""
+    row = SettingsModel(imap_server="imap.example.com", webauthn_user_id=None)
+    db_session.add(row)
+    db_session.commit()
+
+    first = ensure_webauthn_user_id(db_session)
+    second = ensure_webauthn_user_id(db_session)
+    assert first == second
+    assert "=" not in first
+    assert len(first) % 4 != 1

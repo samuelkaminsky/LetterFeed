@@ -269,4 +269,68 @@ describe("LoginPage", () => {
       )
     })
   })
+
+  it("arms Conditional UI autofill and re-arms after a 404 verification failure", async () => {
+    mockedUseAuth.mockReturnValue({
+      login,
+      loginWithPasskey,
+      passkeysEnabled: true,
+      isAuthenticated: false,
+      isLoading: false,
+    })
+    mockedPasskeys.getPasskeyCapabilities.mockResolvedValue({
+      supported: true,
+      platformAuthenticator: true,
+      conditionalGet: true,
+    })
+    mockedApi.getPasskeyLoginOptions
+      .mockResolvedValueOnce({
+        challenge_id: "cond-1",
+        options: { challenge: "abc1", rpId: "letterfeed.example.com" },
+      })
+      .mockResolvedValueOnce({
+        challenge_id: "cond-2",
+        options: { challenge: "abc2", rpId: "letterfeed.example.com" },
+      })
+    mockedPasskeys.parseRequestOptions.mockResolvedValue({
+      challenge: new Uint8Array([1]),
+      rpId: "letterfeed.example.com",
+    })
+    const fakeCred = { id: "c3RhbGUta2V5", type: "public-key" } as unknown as Credential
+    mockedPasskeys.serializeCredential.mockReturnValue({
+      id: "c3RhbGUta2V5",
+      type: "public-key",
+    })
+    loginWithPasskey.mockRejectedValueOnce(
+      Object.assign(new Error("Passkey not recognized."), { status: 404, toasted: true })
+    )
+
+    const getSpy = jest
+      .fn()
+      .mockResolvedValueOnce(fakeCred)
+      .mockImplementationOnce(() => new Promise(() => {}))
+    Object.defineProperty(navigator, "credentials", {
+      value: { get: getSpy },
+      configurable: true,
+    })
+
+    render(<LoginPage />)
+
+    await waitFor(() => {
+      expect(mockedPasskeys.signalUnknownCredential).toHaveBeenCalledWith(
+        "letterfeed.example.com",
+        "c3RhbGUta2V5"
+      )
+      // Re-armed a second conditional request after the 404 failure
+      expect(getSpy).toHaveBeenCalledTimes(2)
+      expect(getSpy).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ mediation: "conditional" })
+      )
+      expect(getSpy).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ mediation: "conditional" })
+      )
+    })
+  })
 })

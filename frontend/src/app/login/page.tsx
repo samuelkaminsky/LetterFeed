@@ -72,19 +72,38 @@ export default function LoginPage() {
   }, [isLoading, isAuthenticated, passkeysEnabled])
 
   // Arm Conditional UI autofill when the browser and server both support passkeys.
+  // Refresh before the 5-minute server challenge TTL and re-arm after verification failures.
   useEffect(() => {
-    if (
-      isLoading ||
-      isAuthenticated ||
-      !passkeysEnabled ||
-      !conditionalGetSupported ||
-      isPasskeyLoading
-    ) {
+    if (isLoading || isAuthenticated || !passkeysEnabled || !conditionalGetSupported) {
       return
     }
+    const CHALLENGE_REFRESH_MS = 240_000
     let active = true
+    let armedAt = 0
+    let refreshTimer: number | null = null
     const abortController = new AbortController()
     conditionalAbortRef.current = abortController
+
+    const clearRefreshTimer = () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer)
+        refreshTimer = null
+      }
+    }
+
+    const handleVisibilityChange = () => {
+      if (
+        active &&
+        document.visibilityState === "visible" &&
+        armedAt > 0 &&
+        Date.now() - armedAt >= CHALLENGE_REFRESH_MS
+      ) {
+        clearRefreshTimer()
+        abortController.abort()
+        setConditionalTrigger((n) => n + 1)
+      }
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange)
 
     const runConditionalAuth = async () => {
       try {
@@ -95,13 +114,23 @@ export default function LoginPage() {
         const publicKey = await parseRequestOptions(options)
         if (!active || abortController.signal.aborted) return
 
+        armedAt = Date.now()
+        refreshTimer = window.setTimeout(() => {
+          if (active) {
+            abortController.abort()
+            setConditionalTrigger((n) => n + 1)
+          }
+        }, CHALLENGE_REFRESH_MS)
+
         const credential = await navigator.credentials.get({
           publicKey,
           signal: abortController.signal,
           mediation: "conditional",
         })
+        clearRefreshTimer()
         if (!active) return
 
+        setIsPasskeyLoading(true)
         const encoded = serializeCredential(credential)
         const rpId = extractRpIdFromRequestOptions(options)
         try {
@@ -113,8 +142,16 @@ export default function LoginPage() {
           if (!isToastedError(verifyErr)) {
             toast.error("Passkey sign-in failed.")
           }
+          if (active) {
+            setConditionalTrigger((n) => n + 1)
+          }
+        } finally {
+          if (active) {
+            setIsPasskeyLoading(false)
+          }
         }
       } catch (err: unknown) {
+        clearRefreshTimer()
         if (!active || isWebAuthnCancelOrAbortError(err)) {
           return
         }
@@ -126,6 +163,8 @@ export default function LoginPage() {
 
     return () => {
       active = false
+      clearRefreshTimer()
+      document.removeEventListener("visibilitychange", handleVisibilityChange)
       abortController.abort()
       if (conditionalAbortRef.current === abortController) {
         conditionalAbortRef.current = null
@@ -136,7 +175,6 @@ export default function LoginPage() {
     isAuthenticated,
     passkeysEnabled,
     conditionalGetSupported,
-    isPasskeyLoading,
     conditionalTrigger,
     loginWithPasskey,
   ])

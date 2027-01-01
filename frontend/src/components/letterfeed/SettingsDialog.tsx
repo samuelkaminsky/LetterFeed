@@ -157,6 +157,8 @@ export function SettingsDialog({
   const [isExportingConfig, setIsExportingConfig] = useState(false)
   const [isImportingConfig, setIsImportingConfig] = useState(false)
   const [passkeyMeta, setPasskeyMeta] = useState<PasskeyServerMeta | null>(null)
+  const [isEditingPasskey, setIsEditingPasskey] = useState(false)
+  const [cancelPasskeyEditToken, setCancelPasskeyEditToken] = useState(0)
   const importInputRef = useRef<HTMLInputElement | null>(null)
 
   const isBusy = isSaving || isExportingConfig || isImportingConfig
@@ -177,6 +179,7 @@ export function SettingsDialog({
       setIsLoadingStats(true)
       setIsExportingConfig(false)
       setIsImportingConfig(false)
+      setIsEditingPasskey(false)
     }
   }
 
@@ -334,7 +337,15 @@ export function SettingsDialog({
         }
       }}
     >
-      <DialogContent className="sm:max-w-[600px] max-h-[90vh] overflow-y-auto">
+      <DialogContent
+        className="sm:max-w-[600px] max-h-[90vh] overflow-y-auto"
+        onEscapeKeyDown={(event) => {
+          if (isEditingPasskey) {
+            event.preventDefault()
+            setCancelPasskeyEditToken((n) => n + 1)
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle>Settings</DialogTitle>
           <DialogDescription>
@@ -604,6 +615,8 @@ export function SettingsDialog({
               isAuthConfigured={Boolean(settings.auth_username?.trim())}
               disabled={isBusy}
               onMetaLoaded={setPasskeyMeta}
+              onEditingChange={setIsEditingPasskey}
+              cancelEditToken={cancelPasskeyEditToken}
             />
           </div>
 

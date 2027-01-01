@@ -127,7 +127,7 @@ describe("PasskeysSection", () => {
     })
   })
 
-  it("signals unknown credential if server verification fails after creation", async () => {
+  it("signals unknown credential only on HTTP 400 verification failure (not 409 or network errors)", async () => {
     mockedApi.getPasskeyRegistrationOptions.mockResolvedValue({
       challenge_id: "reg-fail",
       options: { rp: { id: "letterfeed.example.com", name: "LetterFeed" }, challenge: "xyz" },
@@ -135,9 +135,6 @@ describe("PasskeysSection", () => {
     mockedPasskeys.parseCreationOptions.mockResolvedValue({} as PublicKeyCredentialCreationOptions)
     const fakeCred = { id: "b3JwaGFuLWtleQ" } as unknown as Credential
     mockedPasskeys.serializeCredential.mockReturnValue({ id: "b3JwaGFuLWtleQ" })
-    mockedApi.verifyPasskeyRegistration.mockRejectedValue(
-      Object.assign(new Error("Verification failed"), { toasted: true })
-    )
     Object.defineProperty(navigator, "credentials", {
       value: { create: jest.fn().mockResolvedValue(fakeCred) },
       configurable: true,
@@ -146,25 +143,67 @@ describe("PasskeysSection", () => {
     render(<PasskeysSection isOpen={true} isAuthConfigured={true} />)
     await screen.findByText("MacBook Touch ID")
 
+    // HTTP 400 -> signalUnknownCredential IS called
+    mockedApi.verifyPasskeyRegistration.mockRejectedValueOnce(
+      Object.assign(new Error("Verification failed"), { status: 400, toasted: true })
+    )
     fireEvent.click(screen.getByRole("button", { name: /Add Passkey/i }))
-
     await waitFor(() => {
       expect(mockedPasskeys.signalUnknownCredential).toHaveBeenCalledWith(
         "letterfeed.example.com",
         "b3JwaGFuLWtleQ"
       )
     })
+
+    mockedPasskeys.signalUnknownCredential.mockClear()
+
+    // HTTP 409 Conflict -> signalUnknownCredential must NOT be called
+    mockedApi.verifyPasskeyRegistration.mockRejectedValueOnce(
+      Object.assign(new Error("Already registered"), { status: 409, toasted: true })
+    )
+    fireEvent.click(screen.getByRole("button", { name: /Add Passkey/i }))
+    await waitFor(() => {
+      expect(mockedApi.verifyPasskeyRegistration).toHaveBeenCalledTimes(2)
+    })
+    expect(mockedPasskeys.signalUnknownCredential).not.toHaveBeenCalled()
+
+    // Transient network error -> signalUnknownCredential must NOT be called
+    mockedApi.verifyPasskeyRegistration.mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    fireEvent.click(screen.getByRole("button", { name: /Add Passkey/i }))
+    await waitFor(() => {
+      expect(mockedApi.verifyPasskeyRegistration).toHaveBeenCalledTimes(3)
+    })
+    expect(mockedPasskeys.signalUnknownCredential).not.toHaveBeenCalled()
   })
 
-  it("renames and deletes a passkey", async () => {
+  it("renames, deletes a passkey, and updates AuthContext passkeysEnabled", async () => {
+    const { AuthContext } = await import("@/contexts/AuthContext")
+    const setPasskeysEnabled = jest.fn()
+
     mockedApi.renamePasskey.mockResolvedValue({
       ...samplePasskey,
       name: "Personal MacBook",
     })
     mockedApi.deletePasskey.mockResolvedValue({ deleted: true })
 
-    render(<PasskeysSection isOpen={true} isAuthConfigured={true} />)
+    render(
+      <AuthContext.Provider
+        value={{
+          isAuthenticated: true,
+          isAuthEnabled: true,
+          passkeysEnabled: false,
+          setPasskeysEnabled,
+          login: jest.fn(),
+          loginWithPasskey: jest.fn(),
+          logout: jest.fn(),
+          isLoading: false,
+        }}
+      >
+        <PasskeysSection isOpen={true} isAuthConfigured={true} />
+      </AuthContext.Provider>
+    )
     await screen.findByText("MacBook Touch ID")
+    expect(setPasskeysEnabled).toHaveBeenCalledWith(true)
 
     // Rename
     fireEvent.click(screen.getByRole("button", { name: /Rename MacBook Touch ID/i }))
@@ -177,7 +216,7 @@ describe("PasskeysSection", () => {
       expect(screen.getByText("Personal MacBook")).toBeInTheDocument()
     })
 
-    // Delete
+    // Delete last passkey -> flips AuthContext passkeysEnabled to false
     mockedApi.getPasskeys.mockResolvedValueOnce({
       rp_id: "letterfeed.example.com",
       user_id: "dGVzdC11c2VyLTE",
@@ -193,6 +232,7 @@ describe("PasskeysSection", () => {
         "dGVzdC11c2VyLTE",
         []
       )
+      expect(setPasskeysEnabled).toHaveBeenLastCalledWith(false)
       expect(screen.getByText(/No passkeys registered yet/i)).toBeInTheDocument()
     })
   })

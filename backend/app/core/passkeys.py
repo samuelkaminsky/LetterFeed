@@ -70,7 +70,11 @@ _VALID_TRANSPORTS: Final[dict[str, AuthenticatorTransport]] = {
 }
 
 _CHALLENGE_TTL_SECONDS: Final[float] = 300.0
-_MAX_PENDING_CHALLENGES: Final[int] = 512
+_MAX_REGISTRATION_CHALLENGES: Final[int] = 128
+_MAX_AUTHENTICATION_CHALLENGES: Final[int] = 512
+_OPTIONS_RATE_LIMIT_MAX_REQUESTS: Final[int] = 30
+_OPTIONS_RATE_LIMIT_WINDOW_SECONDS: Final[float] = 300.0
+_OPTIONS_RATE_LIMIT_MAX_IPS: Final[int] = 1024
 
 ChallengeKind = Literal["registration", "authentication"]
 
@@ -87,7 +91,23 @@ class PendingWebAuthnChallenge:
 
 
 _challenge_lock = threading.Lock()
-_pending_challenges: OrderedDict[str, PendingWebAuthnChallenge] = OrderedDict()
+_pending_registration_challenges: OrderedDict[str, PendingWebAuthnChallenge] = (
+    OrderedDict()
+)
+_pending_authentication_challenges: OrderedDict[str, PendingWebAuthnChallenge] = (
+    OrderedDict()
+)
+_options_rate_lock = threading.Lock()
+_options_rate_requests: OrderedDict[str, list[float]] = OrderedDict()
+
+
+def _store_for_kind(
+    kind: ChallengeKind,
+) -> tuple[OrderedDict[str, PendingWebAuthnChallenge], int]:
+    """Return the bounded challenge store and max capacity for a challenge kind."""
+    if kind == "registration":
+        return _pending_registration_challenges, _MAX_REGISTRATION_CHALLENGES
+    return _pending_authentication_challenges, _MAX_AUTHENTICATION_CHALLENGES
 
 
 def encode_base64url(data: bytes) -> str:
@@ -230,13 +250,39 @@ def resolve_webauthn_rp_id(request: Request) -> str:
     return "localhost"
 
 
-def _prune_expired_challenges(now: float) -> None:
-    """Remove expired entries from the pending challenge store (caller holds lock)."""
-    expired_keys = [
-        key for key, item in _pending_challenges.items() if item.expires_at <= now
-    ]
+def _prune_expired_challenges(
+    store: OrderedDict[str, PendingWebAuthnChallenge], now: float
+) -> None:
+    """Remove expired entries from a pending challenge store (caller holds lock)."""
+    expired_keys = [key for key, item in store.items() if item.expires_at <= now]
     for key in expired_keys:
-        _pending_challenges.pop(key, None)
+        store.pop(key, None)
+
+
+def check_passkey_options_rate_limit(client_ip: str) -> None:
+    """Enforce a per-IP request cap on public passkey login options generation."""
+    from fastapi import HTTPException, status
+
+    now = time.monotonic()
+    cutoff = now - _OPTIONS_RATE_LIMIT_WINDOW_SECONDS
+    with _options_rate_lock:
+        recent = [ts for ts in _options_rate_requests.get(client_ip, []) if ts > cutoff]
+        if len(recent) >= _OPTIONS_RATE_LIMIT_MAX_REQUESTS:
+            retry_after = max(
+                1, int(recent[0] + _OPTIONS_RATE_LIMIT_WINDOW_SECONDS - now) + 1
+            )
+            _options_rate_requests[client_ip] = recent
+            _options_rate_requests.move_to_end(client_ip)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many passkey sign-in requests. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        recent.append(now)
+        _options_rate_requests[client_ip] = recent
+        _options_rate_requests.move_to_end(client_ip)
+        while len(_options_rate_requests) > _OPTIONS_RATE_LIMIT_MAX_IPS:
+            _options_rate_requests.popitem(last=False)
 
 
 def issue_challenge(
@@ -255,12 +301,13 @@ def issue_challenge(
         user_verification=user_verification,
         expires_at=now + _CHALLENGE_TTL_SECONDS,
     )
+    store, max_entries = _store_for_kind(kind)
     with _challenge_lock:
-        _prune_expired_challenges(now)
-        _pending_challenges[challenge_id] = record
-        _pending_challenges.move_to_end(challenge_id)
-        while len(_pending_challenges) > _MAX_PENDING_CHALLENGES:
-            _pending_challenges.popitem(last=False)
+        _prune_expired_challenges(store, now)
+        store[challenge_id] = record
+        store.move_to_end(challenge_id)
+        while len(store) > max_entries:
+            store.popitem(last=False)
     return challenge_id, challenge_bytes
 
 
@@ -269,18 +316,22 @@ def consume_challenge(
 ) -> PendingWebAuthnChallenge | None:
     """Atomically pop and return a valid, unexpired pending challenge, or None."""
     now = time.monotonic()
+    store, _ = _store_for_kind(expected_kind)
     with _challenge_lock:
-        _prune_expired_challenges(now)
-        record = _pending_challenges.pop(challenge_id, None)
+        _prune_expired_challenges(store, now)
+        record = store.pop(challenge_id, None)
     if record is None or record.kind != expected_kind or record.expires_at <= now:
         return None
     return record
 
 
 def clear_webauthn_challenges() -> None:
-    """Clear all in-memory WebAuthn challenges (primarily for test isolation)."""
+    """Clear all in-memory WebAuthn challenges and options rate limits."""
     with _challenge_lock:
-        _pending_challenges.clear()
+        _pending_registration_challenges.clear()
+        _pending_authentication_challenges.clear()
+    with _options_rate_lock:
+        _options_rate_requests.clear()
 
 
 def build_registration_options(

@@ -15,6 +15,7 @@ interface AuthContextType {
   isAuthenticated: boolean
   isAuthEnabled: boolean
   passkeysEnabled: boolean
+  setPasskeysEnabled: (enabled: boolean) => void
   login: (username: string, password: string, rememberMe?: boolean) => Promise<void>
   loginWithPasskey: (
     challengeId: string,
@@ -113,6 +114,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
         isAuthenticated,
         isAuthEnabled,
         passkeysEnabled,
+        setPasskeysEnabled,
         login,
         loginWithPasskey,
         logout,

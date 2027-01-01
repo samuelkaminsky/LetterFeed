@@ -25,6 +25,7 @@ from app.core.logging import get_logger
 from app.core.passkeys import (
     build_authentication_options,
     build_registration_options,
+    check_passkey_options_rate_limit,
     consume_challenge,
     default_passkey_name,
     encode_base64url,
@@ -357,6 +358,7 @@ def create_passkey_login_options(
     """Generate discoverable WebAuthn request options for passkey sign-in."""
     client_ip = get_client_ip(request)
     check_login_rate_limit(client_ip)
+    check_passkey_options_rate_limit(client_ip)
 
     auth_creds = _get_auth_credentials(db)
     if not auth_creds.get("username") or not auth_creds.get("password_hash"):

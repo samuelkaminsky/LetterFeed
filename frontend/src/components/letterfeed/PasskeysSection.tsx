@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useContext, useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
@@ -9,11 +9,13 @@ import { Check, KeyRound, Loader2, Pencil, Plus, Trash2, X } from "lucide-react"
 import {
   type PasskeySummary,
   deletePasskey,
+  getHttpStatus,
   getPasskeyRegistrationOptions,
   getPasskeys,
   renamePasskey,
   verifyPasskeyRegistration,
 } from "@/lib/api"
+import { AuthContext } from "@/contexts/AuthContext"
 import {
   extractRpIdFromCreationOptions,
   formatWebAuthnClientError,
@@ -36,6 +38,8 @@ interface PasskeysSectionProps {
   isAuthConfigured: boolean
   disabled?: boolean
   onMetaLoaded?: (meta: PasskeyServerMeta | null) => void
+  onEditingChange?: (editing: boolean) => void
+  cancelEditToken?: number
 }
 
 export function PasskeysSection({
@@ -43,7 +47,12 @@ export function PasskeysSection({
   isAuthConfigured,
   disabled = false,
   onMetaLoaded,
+  onEditingChange,
+  cancelEditToken = 0,
 }: PasskeysSectionProps) {
+  const auth = useContext(AuthContext)
+  const setPasskeysEnabled = auth?.setPasskeysEnabled
+
   const [passkeys, setPasskeys] = useState<PasskeySummary[]>([])
   const [meta, setMeta] = useState<PasskeyServerMeta | null>(null)
   const [isLoading, setIsLoading] = useState(false)
@@ -65,6 +74,19 @@ export function PasskeysSection({
     }
   }
 
+  const [prevCancelToken, setPrevCancelToken] = useState(cancelEditToken)
+  if (prevCancelToken !== cancelEditToken) {
+    setPrevCancelToken(cancelEditToken)
+    if (editingId !== null) {
+      setEditingId(null)
+      setEditingName("")
+    }
+  }
+
+  useEffect(() => {
+    onEditingChange?.(editingId !== null)
+  }, [editingId, onEditingChange])
+
   useEffect(() => {
     if (!isOpen || !isAuthConfigured) return
     let active = true
@@ -83,6 +105,7 @@ export function PasskeysSection({
       .then((data) => {
         if (!active) return
         setPasskeys(data.passkeys)
+        setPasskeysEnabled?.(data.passkeys.length > 0)
         const nextMeta = { rpId: data.rp_id, userId: data.user_id }
         setMeta(nextMeta)
         onMetaLoaded?.(nextMeta)
@@ -105,11 +128,12 @@ export function PasskeysSection({
     return () => {
       active = false
     }
-  }, [isOpen, isAuthConfigured, onMetaLoaded])
+  }, [isOpen, isAuthConfigured, onMetaLoaded, setPasskeysEnabled])
 
   const refreshPasskeys = async (syncSignals: boolean) => {
     const data = await getPasskeys({ suppressToast: true })
     setPasskeys(data.passkeys)
+    setPasskeysEnabled?.(data.passkeys.length > 0)
     const nextMeta = { rpId: data.rp_id, userId: data.user_id }
     setMeta(nextMeta)
     onMetaLoaded?.(nextMeta)
@@ -144,7 +168,11 @@ export function PasskeysSection({
       try {
         await verifyPasskeyRegistration(challengeId, encoded, newPasskeyName)
       } catch (verifyErr: unknown) {
-        await signalUnknownCredential(rpId, encoded.id)
+        // Only signal unknown credential on explicit HTTP 400 rejection (never on
+        // 409 Conflict, 401 session expiry, or transient 5xx/network errors).
+        if (getHttpStatus(verifyErr) === 400) {
+          await signalUnknownCredential(rpId, encoded.id)
+        }
         if (!isToastedError(verifyErr)) {
           toast.error("Failed to verify new passkey.")
         }
@@ -212,7 +240,7 @@ export function PasskeysSection({
     }
   }
 
-  const isActionBusy = disabled || isRegistering || busyId !== null
+  const isActionBusy = disabled || isLoading || isRegistering || busyId !== null
 
   return (
     <div className="space-y-3 pt-2">

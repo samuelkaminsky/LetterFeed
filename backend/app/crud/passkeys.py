@@ -1,6 +1,7 @@
 """CRUD operations for WebAuthn passkeys and the stable user handle."""
 
 import secrets
+import threading
 from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
@@ -15,22 +16,36 @@ from app.models.passkeys import Passkey
 from app.models.settings import Settings as SettingsModel
 from app.schemas.passkeys import PasskeySummary
 
+_user_id_lock = threading.Lock()
+
 
 def ensure_webauthn_user_id(db: Session) -> str:
-    """Return the persistent Base64URL WebAuthn user handle, creating it if absent."""
+    """Return the persistent Base64URL WebAuthn user handle, creating it atomically if absent."""
     db_settings = db.query(SettingsModel).first()
     if db_settings and db_settings.webauthn_user_id:
         return db_settings.webauthn_user_id
 
-    user_id = encode_base64url(secrets.token_bytes(32))
-    if db_settings is None:
-        db_settings = SettingsModel(webauthn_user_id=user_id)
-        db.add(db_settings)
-    else:
-        db_settings.webauthn_user_id = user_id
-    db.commit()
-    db.refresh(db_settings)
-    return user_id
+    with _user_id_lock:
+        db.expire_all()
+        db_settings = db.query(SettingsModel).first()
+        if db_settings and db_settings.webauthn_user_id:
+            return db_settings.webauthn_user_id
+
+        candidate = encode_base64url(secrets.token_bytes(32))
+        if db_settings is None:
+            db_settings = SettingsModel(webauthn_user_id=candidate)
+            db.add(db_settings)
+            db.commit()
+            db.refresh(db_settings)
+            return candidate
+
+        db.query(SettingsModel).filter(
+            SettingsModel.id == db_settings.id,
+            SettingsModel.webauthn_user_id.is_(None),
+        ).update({"webauthn_user_id": candidate}, synchronize_session=False)
+        db.commit()
+        db.refresh(db_settings)
+        return db_settings.webauthn_user_id or candidate
 
 
 def has_passkeys(db: Session) -> bool:
