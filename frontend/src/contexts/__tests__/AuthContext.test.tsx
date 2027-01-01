@@ -287,4 +287,48 @@ describe("AuthContext", () => {
     unmount()
     expect(mockedApi.setUnauthorizedHandler).toHaveBeenLastCalledWith(null)
   })
+
+  it("exposes passkeysEnabled and authenticates via loginWithPasskey", async () => {
+    mockedApi.getAuthStatus.mockResolvedValue({
+      auth_enabled: true,
+      authenticated: false,
+      passkeys_enabled: true,
+    })
+    mockedApi.verifyPasskeyLogin.mockResolvedValue()
+    render(
+      <AuthProvider>
+        <AuthContext.Consumer>
+          {(value) => (
+            <>
+              <span>Passkeys Enabled: {value?.passkeysEnabled.toString()}</span>
+              <span>Is Authenticated: {value?.isAuthenticated.toString()}</span>
+              <button
+                onClick={() =>
+                  value?.loginWithPasskey("challenge-1", { id: "dGVzdC1jcmVkLTE" }, true)
+                }
+              >
+                Passkey Login
+              </button>
+            </>
+          )}
+        </AuthContext.Consumer>
+      </AuthProvider>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText("Passkeys Enabled: true")).toBeInTheDocument()
+      expect(screen.getByText("Is Authenticated: false")).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText("Passkey Login"))
+    await waitFor(() => {
+      expect(mockedApi.verifyPasskeyLogin).toHaveBeenCalledWith(
+        "challenge-1",
+        { id: "dGVzdC1jcmVkLTE" },
+        true
+      )
+      expect(screen.getByText("Is Authenticated: true")).toBeInTheDocument()
+      expect(push).toHaveBeenCalledWith("/")
+    })
+  })
 })

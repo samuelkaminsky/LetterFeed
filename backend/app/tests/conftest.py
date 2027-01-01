@@ -25,6 +25,7 @@ def setup_and_teardown_db():
     """
     from app.core.auth import clear_auth_credentials_cache
     from app.core.newsletter_jobs import reset_newsletter_jobs
+    from app.core.passkeys import clear_webauthn_challenges
     from app.core.sync_status import reset_sync_status
     from app.crud.entries import _latest_timestamp_cache, bump_metadata_version
     from app.crud.feed_cache import _feed_gzip_cache, _feed_memory_cache
@@ -39,6 +40,7 @@ def setup_and_teardown_db():
         _latest_timestamp_cache.clear()
         clear_identity_cache()
         clear_auth_credentials_cache()
+        clear_webauthn_challenges()
         clear_master_feed_token_cache()
         reset_sync_status()
         reset_failure_alert_state()

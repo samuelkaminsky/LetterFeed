@@ -98,6 +98,22 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("CORS_ORIGINS", "LETTERFEED_CORS_ORIGINS"),
     )
+    webauthn_rp_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("WEBAUTHN_RP_ID", "LETTERFEED_WEBAUTHN_RP_ID"),
+    )
+    webauthn_rp_name: str = Field(
+        default="LetterFeed",
+        validation_alias=AliasChoices(
+            "WEBAUTHN_RP_NAME", "LETTERFEED_WEBAUTHN_RP_NAME"
+        ),
+    )
+    webauthn_origins: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "WEBAUTHN_ORIGINS", "LETTERFEED_WEBAUTHN_ORIGINS"
+        ),
+    )
 
     @property
     def cors_origins_list(self) -> list[str]:
@@ -109,6 +125,13 @@ class Settings(BaseSettings):
             "http://localhost:3000",
             "http://127.0.0.1:5173",
         ]
+
+    @property
+    def webauthn_origins_list(self) -> list[str]:
+        """Allowed WebAuthn origins; falls back to CORS origins when unset."""
+        if self.webauthn_origins.strip():
+            return [o.strip() for o in self.webauthn_origins.split(",") if o.strip()]
+        return self.cors_origins_list
 
 
 settings = Settings()

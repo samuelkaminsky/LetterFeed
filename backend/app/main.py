@@ -15,8 +15,10 @@ from app.core.scheduler import scheduler, start_scheduler_with_interval
 from app.core.security import CSRFProtectionMiddleware, SecurityHeadersMiddleware
 from app.core.sync_status import init_sync_status_from_db
 from app.crud.entries import init_metadata_version_from_db
+from app.crud.passkeys import ensure_webauthn_user_id
 from app.crud.search import init_entries_fts
 from app.crud.settings import create_initial_settings
+from app.models.passkeys import Passkey  # noqa: F401
 from app.models.sync_runs import SyncRun  # noqa: F401
 from app.routers import auth, feeds, health, imap, newsletters, search
 
@@ -56,6 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     with SessionLocal() as db:
         create_initial_settings(db)
+        ensure_webauthn_user_id(db)
         init_metadata_version_from_db(db)
         init_sync_status_from_db(db)
 

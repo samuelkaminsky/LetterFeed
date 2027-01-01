@@ -25,7 +25,11 @@ def test_auth_status_disabled(client: TestClient):
     """Test auth status when auth is disabled."""
     response = client.get("/auth/status")
     assert response.status_code == 200
-    assert response.json() == {"auth_enabled": False, "authenticated": True}
+    assert response.json() == {
+        "auth_enabled": False,
+        "authenticated": True,
+        "passkeys_enabled": False,
+    }
 
 
 def test_auth_status_enabled(client: TestClient, db_session: Session):
@@ -41,7 +45,11 @@ def test_auth_status_enabled(client: TestClient, db_session: Session):
 
     response = client.get("/auth/status")
     assert response.status_code == 200
-    assert response.json() == {"auth_enabled": True, "authenticated": False}
+    assert response.json() == {
+        "auth_enabled": True,
+        "authenticated": False,
+        "passkeys_enabled": False,
+    }
 
 
 def test_login_endpoint(client: TestClient, db_session: Session):
@@ -197,16 +205,28 @@ def test_auth_with_env_vars(client: TestClient):
 
         response = client.get("/auth/status")
         assert response.status_code == 200
-        assert response.json() == {"auth_enabled": True, "authenticated": True}
+        assert response.json() == {
+            "auth_enabled": True,
+            "authenticated": True,
+            "passkeys_enabled": False,
+        }
 
         client.cookies.clear()
         response = client.get("/auth/status")
         assert response.status_code == 200
-        assert response.json() == {"auth_enabled": True, "authenticated": False}
+        assert response.json() == {
+            "auth_enabled": True,
+            "authenticated": False,
+            "passkeys_enabled": False,
+        }
 
         response = client.get("/auth/status", headers=headers)
         assert response.status_code == 200
-        assert response.json() == {"auth_enabled": True, "authenticated": True}
+        assert response.json() == {
+            "auth_enabled": True,
+            "authenticated": True,
+            "passkeys_enabled": False,
+        }
 
 
 def test_login_sets_cookie(client: TestClient, db_session: Session):
@@ -313,10 +333,15 @@ def test_auth_status_authenticated_with_bearer_and_cookie(
     assert client.get("/auth/status").json() == {
         "auth_enabled": True,
         "authenticated": False,
+        "passkeys_enabled": False,
     }
     assert client.get(
         "/auth/status", headers={"Authorization": "Bearer invalid"}
-    ).json() == {"auth_enabled": True, "authenticated": False}
+    ).json() == {
+        "auth_enabled": True,
+        "authenticated": False,
+        "passkeys_enabled": False,
+    }
 
     login_res = client.post(
         "/auth/login", data={"username": "admin", "password": "password"}
@@ -328,6 +353,7 @@ def test_auth_status_authenticated_with_bearer_and_cookie(
     assert client.get("/auth/status").json() == {
         "auth_enabled": True,
         "authenticated": True,
+        "passkeys_enabled": False,
     }
 
     # Clear cookies and authenticate solely via Bearer header
@@ -335,10 +361,15 @@ def test_auth_status_authenticated_with_bearer_and_cookie(
     assert client.get("/auth/status").json() == {
         "auth_enabled": True,
         "authenticated": False,
+        "passkeys_enabled": False,
     }
     assert client.get(
         "/auth/status", headers={"Authorization": f"Bearer {token}"}
-    ).json() == {"auth_enabled": True, "authenticated": True}
+    ).json() == {
+        "auth_enabled": True,
+        "authenticated": True,
+        "passkeys_enabled": False,
+    }
 
 
 def test_auth_status_production_without_auth_configured(client: TestClient):
@@ -352,7 +383,11 @@ def test_auth_status_production_without_auth_configured(client: TestClient):
 
         response = client.get("/auth/status")
         assert response.status_code == 200
-        assert response.json() == {"auth_enabled": False, "authenticated": False}
+        assert response.json() == {
+            "auth_enabled": False,
+            "authenticated": False,
+            "passkeys_enabled": False,
+        }
 
 
 def test_login_rate_limiting_and_reset(client: TestClient, db_session: Session):

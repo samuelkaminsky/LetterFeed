@@ -4,6 +4,7 @@ import "@testing-library/jest-dom"
 import { SettingsDialog } from "../SettingsDialog"
 import { Settings } from "@/lib/api"
 import * as api from "@/lib/api"
+import * as passkeysLib from "@/lib/passkeys"
 import { toast } from "sonner"
 
 // Mock the API module
@@ -14,6 +15,12 @@ jest.mock("@/lib/api", () => ({
   getDatabaseStats: jest.fn(),
   exportNewsletterConfig: jest.fn(),
   importNewsletterConfig: jest.fn(),
+  getPasskeys: jest.fn(),
+}))
+
+jest.mock("@/lib/passkeys", () => ({
+  ...jest.requireActual("@/lib/passkeys"),
+  signalCurrentUserDetails: jest.fn(),
 }))
 
 // Mock the toast module
@@ -25,6 +32,7 @@ jest.mock("sonner", () => ({
 }))
 
 const mockedApi = api as jest.Mocked<typeof api>
+const mockedPasskeys = passkeysLib as jest.Mocked<typeof passkeysLib>
 
 const mockStats: api.DatabaseStats = {
   database_size_bytes: 2 * 1024 * 1024,
@@ -62,6 +70,12 @@ describe("SettingsDialog", () => {
     jest.clearAllMocks()
     consoleError.mockClear()
     mockedApi.getDatabaseStats.mockResolvedValue(mockStats)
+    mockedApi.getPasskeys.mockResolvedValue({
+      rp_id: "localhost",
+      user_id: "dGVzdC11c2VyLTE",
+      username: "admin",
+      passkeys: [],
+    })
   })
 
   afterAll(() => {
@@ -590,5 +604,66 @@ describe("SettingsDialog", () => {
     const lockedIdleCheckbox = screen.getByLabelText(/Enable IMAP IDLE \(instant push\)/i)
     expect(lockedIdleCheckbox).toBeChecked()
     expect(lockedIdleCheckbox).toBeDisabled()
+  })
+
+  it("cancels passkey rename on Escape without closing dialog and syncs updated username via Signal API", async () => {
+    mockedPasskeys.signalCurrentUserDetails.mockResolvedValue(undefined)
+
+    mockedApi.getPasskeys.mockResolvedValue({
+      rp_id: "letterfeed.example.com",
+      user_id: "dGVzdC11c2VyLTE",
+      username: "admin",
+      passkeys: [
+        {
+          id: "dGVzdC1jcmVkLTE",
+          name: "MacBook Touch ID",
+          provider_name: "iCloud Keychain",
+          aaguid: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",
+          device_type: "multiDevice",
+          backed_up: true,
+          transports: ["internal"],
+          created_at: "2027-01-01T10:00:00Z",
+          last_used_at: null,
+        },
+      ],
+    })
+    mockedApi.updateSettings.mockResolvedValueOnce({
+      ...mockSettings,
+      auth_username: "sam",
+    })
+
+    render(
+      <SettingsDialog
+        settings={mockSettings}
+        folderOptions={mockFolderOptions}
+        isOpen={true}
+        onOpenChange={handleOpenChange}
+        onSuccess={handleSuccess}
+      />
+    )
+
+    // Start inline passkey rename, press Escape -> cancels edit without closing dialog
+    fireEvent.click(await screen.findByRole("button", { name: /Rename MacBook Touch ID/i }))
+    expect(screen.getByLabelText("Edit passkey name")).toBeInTheDocument()
+    fireEvent.keyDown(screen.getByLabelText("Edit passkey name"), { key: "Escape" })
+
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Edit passkey name")).not.toBeInTheDocument()
+    })
+    expect(handleOpenChange).not.toHaveBeenCalledWith(false)
+
+    // Change auth_username and save -> calls signalCurrentUserDetails with server rpId & userId
+    fireEvent.change(screen.getByLabelText(/Auth Username/i), {
+      target: { value: "sam" },
+    })
+    fireEvent.click(screen.getByRole("button", { name: /Save Settings/i }))
+
+    await waitFor(() => {
+      expect(mockedPasskeys.signalCurrentUserDetails).toHaveBeenCalledWith(
+        "letterfeed.example.com",
+        "dGVzdC11c2VyLTE",
+        "sam"
+      )
+    })
   })
 })

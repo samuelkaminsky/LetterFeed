@@ -32,6 +32,8 @@ import {
   testImapConnection,
 } from "@/lib/api"
 import { formatDateTime, isToastedError } from "@/lib/utils"
+import { signalCurrentUserDetails } from "@/lib/passkeys"
+import { PasskeysSection, type PasskeyServerMeta } from "./PasskeysSection"
 import { toast } from "sonner"
 
 function formatBytes(bytes: number | null): string {
@@ -154,6 +156,9 @@ export function SettingsDialog({
   const [isLoadingStats, setIsLoadingStats] = useState(isOpen)
   const [isExportingConfig, setIsExportingConfig] = useState(false)
   const [isImportingConfig, setIsImportingConfig] = useState(false)
+  const [passkeyMeta, setPasskeyMeta] = useState<PasskeyServerMeta | null>(null)
+  const [isEditingPasskey, setIsEditingPasskey] = useState(false)
+  const [cancelPasskeyEditToken, setCancelPasskeyEditToken] = useState(0)
   const importInputRef = useRef<HTMLInputElement | null>(null)
 
   const isBusy = isSaving || isExportingConfig || isImportingConfig
@@ -174,6 +179,7 @@ export function SettingsDialog({
       setIsLoadingStats(true)
       setIsExportingConfig(false)
       setIsImportingConfig(false)
+      setIsEditingPasskey(false)
     }
   }
 
@@ -210,7 +216,12 @@ export function SettingsDialog({
     setIsSaving(true)
     try {
       const payload = buildSettingsPayload(currentSettings)
-      await updateSettings(payload)
+      const previousUsername = settings.auth_username?.trim() ?? ""
+      const updated = await updateSettings(payload)
+      const nextUsername = updated.auth_username?.trim() ?? ""
+      if (passkeyMeta && nextUsername && nextUsername !== previousUsername) {
+        await signalCurrentUserDetails(passkeyMeta.rpId, passkeyMeta.userId, nextUsername)
+      }
       toast.success("Settings saved successfully!")
       onOpenChange(false)
       onSuccess()
@@ -326,7 +337,15 @@ export function SettingsDialog({
         }
       }}
     >
-      <DialogContent className="sm:max-w-[600px] max-h-[90vh] overflow-y-auto">
+      <DialogContent
+        className="sm:max-w-[600px] max-h-[90vh] overflow-y-auto"
+        onEscapeKeyDown={(event) => {
+          if (isEditingPasskey) {
+            event.preventDefault()
+            setCancelPasskeyEditToken((n) => n + 1)
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle>Settings</DialogTitle>
           <DialogDescription>
@@ -591,6 +610,14 @@ export function SettingsDialog({
                 />
               </div>
             </div>
+            <PasskeysSection
+              isOpen={isOpen}
+              isAuthConfigured={Boolean(settings.auth_username?.trim())}
+              disabled={isBusy}
+              onMetaLoaded={setPasskeyMeta}
+              onEditingChange={setIsEditingPasskey}
+              cancelEditToken={cancelPasskeyEditToken}
+            />
           </div>
 
           {/* Backup & Storage */}

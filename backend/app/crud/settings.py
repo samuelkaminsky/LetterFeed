@@ -44,6 +44,7 @@ def create_initial_settings(db: Session) -> None:
 
         env_data_for_db["master_feed_token"] = secrets.token_hex(16)
         env_data_for_db["metadata_version"] = secrets.token_hex(8)
+        env_data_for_db["webauthn_user_id"] = secrets.token_urlsafe(32)
 
         db_settings = SettingsModel(**env_data_for_db)
         db.add(db_settings)
