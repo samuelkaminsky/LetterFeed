@@ -81,8 +81,8 @@ else
 fi
 
 # Apply Debian security updates and cloudflared releases daily between boots.
-# If an update needs a reboot (e.g. kernel), reboot at 04:00 UTC; this script
-# then runs again and refreshes everything else.
+# If an update needs a reboot (e.g. kernel), reboot at 11:00 UTC (3:00 AM PST /
+# 4:00 AM PDT); this script then runs again and refreshes everything else.
 if apt-get install -y unattended-upgrades; then
   cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
@@ -94,7 +94,7 @@ Unattended-Upgrade::Origins-Pattern {
   "origin=cloudflared,codename=any";
 };
 Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+Unattended-Upgrade::Automatic-Reboot-Time "11:00";
 EOF
   # The cloudflared package doesn't restart the tunnel when it's upgraded, so
   # restart it whenever the binary changes.
