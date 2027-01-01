@@ -81,8 +81,8 @@ else
 fi
 
 # Apply Debian security updates and cloudflared releases daily between boots.
-# If an update needs a reboot (e.g. kernel), reboot at 04:00 UTC; this script
-# then runs again and refreshes everything else.
+# If an update needs a reboot (e.g. kernel), reboot at 11:00 UTC (3:00 AM PST /
+# 4:00 AM PDT); this script then runs again and refreshes everything else.
 if apt-get install -y unattended-upgrades; then
   cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
@@ -94,7 +94,7 @@ Unattended-Upgrade::Origins-Pattern {
   "origin=cloudflared,codename=any";
 };
 Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-Time "04:00";
+Unattended-Upgrade::Automatic-Reboot-Time "11:00";
 EOF
   # The cloudflared package doesn't restart the tunnel when it's upgraded, so
   # restart it whenever the binary changes.
@@ -121,8 +121,49 @@ IOSchedulingClass=idle
 CPUQuota=30%
 EOF
   done
+  # Log an explicit marker before Ops Agent stops when a security update
+  # flagged /var/run/reboot-required, so Cloud Monitoring can alert clearly
+  # that the brief downtime is a scheduled security reboot.
+  cat > /usr/local/bin/letterfeed-reboot-notify.sh <<'EOF'
+#!/bin/bash
+set -euo pipefail
+
+if [ ! -f /var/run/reboot-required ]; then
+  exit 0
+fi
+
+PKGS="unknown"
+if [ -s /var/run/reboot-required.pkgs ]; then
+  PKGS="$(sed '/^[[:space:]]*$/d' /var/run/reboot-required.pkgs | sort -u | paste -sd ',' - | sed 's/,/, /g')"
+  [ -n "$PKGS" ] || PKGS="unknown"
+fi
+
+logger -t letterfeed-reboot -p daemon.notice "Scheduled security reboot starting; packages=${PKGS}"
+# Allow Ops Agent (Fluent Bit) time to tail and flush to Cloud Logging before
+# systemd proceeds to stop logging and networking.
+sleep 5
+EOF
+  chmod 755 /usr/local/bin/letterfeed-reboot-notify.sh
+
+  cat > /etc/systemd/system/letterfeed-reboot-notify.service <<'EOF'
+[Unit]
+Description=Log scheduled security reboots before Ops Agent stops
+After=network-online.target syslog.socket rsyslog.service systemd-journald.service google-cloud-ops-agent-fluent-bit.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/bin/letterfeed-reboot-notify.sh
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
   systemctl daemon-reload
   systemctl enable --now cloudflared-restart.path || true
+  systemctl enable --now letterfeed-reboot-notify.service || true
 else
   echo "WARNING: failed to configure unattended-upgrades" >&2
 fi
@@ -353,8 +394,6 @@ systemctl enable --now letterfeed-backup.timer || true
 # Force pull the latest production docker images (to bypass local cached images)
 docker compose pull
 
-# Tear down any running/half-started containers to prevent daemon lock conflicts
-docker compose down || true
-
-# Start LetterFeed cleanly
-docker compose up -d
+# Reconcile containers in place without tearing down already-running ones when
+# images and config have not changed (avoids a second outage on VM reboots).
+docker compose up -d --remove-orphans
