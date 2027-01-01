@@ -14,6 +14,7 @@ jest.mock("@/lib/api", () => ({
   getDatabaseStats: jest.fn(),
   exportNewsletterConfig: jest.fn(),
   importNewsletterConfig: jest.fn(),
+  getPasskeys: jest.fn(),
 }))
 
 // Mock the toast module
@@ -62,6 +63,12 @@ describe("SettingsDialog", () => {
     jest.clearAllMocks()
     consoleError.mockClear()
     mockedApi.getDatabaseStats.mockResolvedValue(mockStats)
+    mockedApi.getPasskeys.mockResolvedValue({
+      rp_id: "localhost",
+      user_id: "dGVzdC11c2VyLTE",
+      username: "admin",
+      passkeys: [],
+    })
   })
 
   afterAll(() => {

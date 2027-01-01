@@ -37,6 +37,7 @@ class Settings(Base):
     )
     auth_username: Mapped[str | None] = mapped_column(String, nullable=True)
     auth_password_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    webauthn_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
     master_feed_token: Mapped[str | None] = mapped_column(String, nullable=True)
     metadata_version: Mapped[str | None] = mapped_column(String, nullable=True)
     metadata_updated_at: Mapped[datetime | None] = mapped_column(

@@ -17,6 +17,7 @@ from app.core.sync_status import init_sync_status_from_db
 from app.crud.entries import init_metadata_version_from_db
 from app.crud.search import init_entries_fts
 from app.crud.settings import create_initial_settings
+from app.models.passkeys import Passkey  # noqa: F401
 from app.models.sync_runs import SyncRun  # noqa: F401
 from app.routers import auth, feeds, health, imap, newsletters, search
 

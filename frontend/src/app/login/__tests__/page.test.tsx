@@ -5,6 +5,8 @@ import LoginPage from "@/app/login/page"
 import { useAuth } from "@/hooks/useAuth"
 import { useRouter } from "next/navigation"
 import { toast } from "sonner"
+import * as api from "@/lib/api"
+import * as passkeys from "@/lib/passkeys"
 
 // Mock the necessary hooks and modules
 jest.mock("@/hooks/useAuth")
@@ -16,20 +18,41 @@ jest.mock("sonner", () => ({
 jest.mock("next/navigation", () => ({
   useRouter: jest.fn(),
 }))
+jest.mock("@/lib/api", () => ({
+  ...jest.requireActual("@/lib/api"),
+  getPasskeyLoginOptions: jest.fn(),
+}))
+jest.mock("@/lib/passkeys", () => ({
+  ...jest.requireActual("@/lib/passkeys"),
+  getPasskeyCapabilities: jest.fn(),
+  parseRequestOptions: jest.fn(),
+  serializeCredential: jest.fn(),
+  signalUnknownCredential: jest.fn(),
+}))
 
 const mockedUseAuth = useAuth as jest.Mock
 const mockedToast = toast as jest.Mocked<typeof toast>
 const mockedUseRouter = useRouter as jest.Mock
+const mockedApi = api as jest.Mocked<typeof api>
+const mockedPasskeys = passkeys as jest.Mocked<typeof passkeys>
 
 describe("LoginPage", () => {
   const login = jest.fn()
+  const loginWithPasskey = jest.fn()
 
   beforeEach(() => {
     jest.clearAllMocks()
     mockedUseAuth.mockReturnValue({
       login,
+      loginWithPasskey,
+      passkeysEnabled: false,
       isAuthenticated: false,
       isLoading: false,
+    })
+    mockedPasskeys.getPasskeyCapabilities.mockResolvedValue({
+      supported: false,
+      platformAuthenticator: false,
+      conditionalGet: false,
     })
   })
 
@@ -38,14 +61,17 @@ describe("LoginPage", () => {
     expect(screen.getByText("LetterFeed")).toBeInTheDocument()
     const usernameInput = screen.getByLabelText("Username")
     const passwordInput = screen.getByLabelText("Password")
-    expect(usernameInput).toHaveAttribute("autocomplete", "username")
+    expect(usernameInput).toHaveAttribute("autocomplete", "username webauthn")
     expect(passwordInput).toHaveAttribute("autocomplete", "current-password")
     expect(screen.getByRole("button", { name: "Sign In" })).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /Sign in with Passkey/i })).not.toBeInTheDocument()
   })
 
   it("shows loading spinner when isLoading is true", () => {
     mockedUseAuth.mockReturnValue({
       login,
+      loginWithPasskey,
+      passkeysEnabled: false,
       isAuthenticated: false,
       isLoading: true,
     })
@@ -58,6 +84,8 @@ describe("LoginPage", () => {
     mockedUseRouter.mockReturnValue({ push })
     mockedUseAuth.mockReturnValue({
       login,
+      loginWithPasskey,
+      passkeysEnabled: false,
       isAuthenticated: true,
       isLoading: false,
     })
@@ -147,6 +175,98 @@ describe("LoginPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign In" }))
     await waitFor(() => {
       expect(mockedToast.error).toHaveBeenCalledWith("Please fill in all fields")
+    })
+  })
+
+  it("signs in with a passkey and honors Remember me when passkeys are enabled", async () => {
+    mockedUseAuth.mockReturnValue({
+      login,
+      loginWithPasskey,
+      passkeysEnabled: true,
+      isAuthenticated: false,
+      isLoading: false,
+    })
+    mockedPasskeys.getPasskeyCapabilities.mockResolvedValue({
+      supported: true,
+      platformAuthenticator: true,
+      conditionalGet: false,
+    })
+    mockedApi.getPasskeyLoginOptions.mockResolvedValue({
+      challenge_id: "challenge-123",
+      options: { challenge: "abc", rpId: "letterfeed.example.com" },
+    })
+    const parsedOptions = { challenge: new Uint8Array([1, 2, 3]), rpId: "letterfeed.example.com" }
+    mockedPasskeys.parseRequestOptions.mockResolvedValue(parsedOptions)
+    const fakeCred = { id: "dGVzdC1jcmVkLTE", type: "public-key" } as unknown as Credential
+    const encodedCred = { id: "dGVzdC1jcmVkLTE", type: "public-key", response: {} }
+    mockedPasskeys.serializeCredential.mockReturnValue(encodedCred)
+    loginWithPasskey.mockResolvedValueOnce(undefined)
+
+    const getSpy = jest.fn().mockResolvedValue(fakeCred)
+    Object.defineProperty(navigator, "credentials", {
+      value: { get: getSpy },
+      configurable: true,
+    })
+
+    render(<LoginPage />)
+
+    const passkeyButton = await screen.findByRole("button", { name: /Sign in with Passkey/i })
+    fireEvent.click(screen.getByLabelText("Remember me (7 days)"))
+    fireEvent.click(passkeyButton)
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith({ publicKey: parsedOptions })
+      expect(loginWithPasskey).toHaveBeenCalledWith("challenge-123", encodedCred, true)
+    })
+  })
+
+  it("signals unknown credential on HTTP 404 from passkey login verification", async () => {
+    mockedUseAuth.mockReturnValue({
+      login,
+      loginWithPasskey,
+      passkeysEnabled: true,
+      isAuthenticated: false,
+      isLoading: false,
+    })
+    mockedPasskeys.getPasskeyCapabilities.mockResolvedValue({
+      supported: true,
+      platformAuthenticator: true,
+      conditionalGet: false,
+    })
+    mockedApi.getPasskeyLoginOptions.mockResolvedValue({
+      challenge_id: "challenge-404",
+      options: { challenge: "abc", rpId: "letterfeed.example.com" },
+    })
+    mockedPasskeys.parseRequestOptions.mockResolvedValue({
+      challenge: new Uint8Array([1]),
+      rpId: "letterfeed.example.com",
+    })
+    const fakeCred = { id: "dGVzdC1jcmVkLTQwNA", type: "public-key" } as unknown as Credential
+    mockedPasskeys.serializeCredential.mockReturnValue({
+      id: "dGVzdC1jcmVkLTQwNA",
+      type: "public-key",
+    })
+    const notFoundErr = Object.assign(new Error("Passkey not recognized."), {
+      status: 404,
+      toasted: true,
+    })
+    loginWithPasskey.mockRejectedValueOnce(notFoundErr)
+
+    Object.defineProperty(navigator, "credentials", {
+      value: { get: jest.fn().mockResolvedValue(fakeCred) },
+      configurable: true,
+    })
+
+    render(<LoginPage />)
+
+    const passkeyButton = await screen.findByRole("button", { name: /Sign in with Passkey/i })
+    fireEvent.click(passkeyButton)
+
+    await waitFor(() => {
+      expect(mockedPasskeys.signalUnknownCredential).toHaveBeenCalledWith(
+        "letterfeed.example.com",
+        "dGVzdC1jcmVkLTQwNA"
+      )
     })
   })
 })

@@ -262,12 +262,60 @@ export interface SettingsCreate {
     auth_password?: string | null;
 }
 
+export interface AuthStatusResponse {
+    auth_enabled: boolean;
+    authenticated?: boolean;
+    passkeys_enabled?: boolean;
+}
+
+export interface PasskeySummary {
+    id: string;
+    name: string;
+    provider_name?: string | null;
+    aaguid: string;
+    device_type: string;
+    backed_up: boolean;
+    transports: string[];
+    created_at: string;
+    last_used_at?: string | null;
+}
+
+export interface PasskeyListResponse {
+    rp_id: string;
+    user_id: string;
+    username?: string | null;
+    passkeys: PasskeySummary[];
+}
+
+export interface PasskeyOptionsResponse {
+    challenge_id: string;
+    options: Record<string, unknown>;
+}
+
+export function getHttpStatus(error: unknown): number | null {
+    if (
+        error &&
+        typeof error === "object" &&
+        "status" in error &&
+        typeof error.status === "number"
+    ) {
+        return error.status;
+    }
+    return null;
+}
+
 interface FetcherConfig {
     returnEmptyArrayOnFailure?: boolean;
     suppressToast?: boolean;
 }
 
-const AUTH_EXEMPT_PATHS = ["/auth/login", "/auth/status", "/auth/verify"];
+const AUTH_EXEMPT_PATHS = [
+    "/auth/login",
+    "/auth/status",
+    "/auth/verify",
+    "/auth/passkeys/login/options",
+    "/auth/passkeys/login/verify",
+];
 
 let unauthorizedHandler: (() => void) | null = null;
 let handlingUnauthorized = false;
@@ -285,8 +333,10 @@ function isAuthExemptUrl(url: string): boolean {
 }
 
 function isLoginUrl(url: string): boolean {
-    const loginPath = `${API_BASE_URL}/auth/login`;
-    return url === loginPath || url.startsWith(`${loginPath}?`);
+    return ["/auth/login", "/auth/passkeys/login/verify"].some((path) => {
+        const fullPath = `${API_BASE_URL}${path}`;
+        return url === fullPath || url.startsWith(`${fullPath}?`);
+    });
 }
 
 function appendFormatParam(url: string, format: FeedFormat = "atom"): string {
@@ -365,7 +415,7 @@ async function fetcher<T>(
                     }
                 }
                 const error = new Error(errorText);
-                Object.assign(error, { toasted: true });
+                Object.assign(error, { toasted: true, status: response.status });
                 throw error;
             }
 
@@ -376,6 +426,7 @@ async function fetcher<T>(
                 return [] as T;
             }
             const error = new Error(errorText);
+            Object.assign(error, { status: response.status });
             if (!suppressToast) {
                 Object.assign(error, { toasted: true });
             }
@@ -401,8 +452,8 @@ async function fetcher<T>(
     }
 }
 
-export async function getAuthStatus(): Promise<{ auth_enabled: boolean; authenticated?: boolean }> {
-    return fetcher<{ auth_enabled: boolean; authenticated?: boolean }>(
+export async function getAuthStatus(): Promise<AuthStatusResponse> {
+    return fetcher<AuthStatusResponse>(
         `${API_BASE_URL}/auth/status`,
         {},
         "Failed to fetch auth status"
@@ -443,6 +494,112 @@ export async function verifyAuth(): Promise<boolean> {
     } catch {
         return false;
     }
+}
+
+export async function getPasskeys(
+    options: { suppressToast?: boolean } = {}
+): Promise<PasskeyListResponse> {
+    return fetcher<PasskeyListResponse>(
+        `${API_BASE_URL}/auth/passkeys`,
+        {},
+        "Failed to fetch passkeys",
+        options
+    );
+}
+
+export async function getPasskeyRegistrationOptions(
+    options: { suppressToast?: boolean } = {}
+): Promise<PasskeyOptionsResponse> {
+    return fetcher<PasskeyOptionsResponse>(
+        `${API_BASE_URL}/auth/passkeys/register/options`,
+        { method: "POST" },
+        "Failed to start passkey registration",
+        options
+    );
+}
+
+export async function verifyPasskeyRegistration(
+    challengeId: string,
+    credential: Record<string, unknown>,
+    name?: string,
+    options: { suppressToast?: boolean } = {}
+): Promise<PasskeySummary> {
+    return fetcher<PasskeySummary>(
+        `${API_BASE_URL}/auth/passkeys/register/verify`,
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                challenge_id: challengeId,
+                credential,
+                ...(name?.trim() ? { name: name.trim() } : {}),
+            }),
+        },
+        "Failed to register passkey",
+        options
+    );
+}
+
+export async function renamePasskey(
+    credentialId: string,
+    name: string,
+    options: { suppressToast?: boolean } = {}
+): Promise<PasskeySummary> {
+    return fetcher<PasskeySummary>(
+        `${API_BASE_URL}/auth/passkeys/${encodeURIComponent(credentialId)}`,
+        {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name }),
+        },
+        "Failed to rename passkey",
+        options
+    );
+}
+
+export async function deletePasskey(
+    credentialId: string,
+    options: { suppressToast?: boolean } = {}
+): Promise<{ deleted: boolean }> {
+    return fetcher<{ deleted: boolean }>(
+        `${API_BASE_URL}/auth/passkeys/${encodeURIComponent(credentialId)}`,
+        { method: "DELETE" },
+        "Failed to delete passkey",
+        options
+    );
+}
+
+export async function getPasskeyLoginOptions(
+    options: { suppressToast?: boolean } = {}
+): Promise<PasskeyOptionsResponse> {
+    return fetcher<PasskeyOptionsResponse>(
+        `${API_BASE_URL}/auth/passkeys/login/options`,
+        { method: "POST" },
+        "Failed to start passkey sign-in",
+        options
+    );
+}
+
+export async function verifyPasskeyLogin(
+    challengeId: string,
+    credential: Record<string, unknown>,
+    rememberMe: boolean = false,
+    options: { suppressToast?: boolean } = {}
+): Promise<void> {
+    await fetcher<{ access_token: string }>(
+        `${API_BASE_URL}/auth/passkeys/login/verify`,
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                challenge_id: challengeId,
+                credential,
+                remember_me: rememberMe,
+            }),
+        },
+        "Passkey sign-in failed",
+        options
+    );
 }
 
 export async function getNewsletters(): Promise<Newsletter[]> {

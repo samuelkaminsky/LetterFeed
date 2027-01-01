@@ -7,13 +7,20 @@ import {
   logout as apiLogout,
   setUnauthorizedHandler,
   verifyAuth,
+  verifyPasskeyLogin,
 } from "@/lib/api"
 import { useRouter } from "next/navigation"
 
 interface AuthContextType {
   isAuthenticated: boolean
   isAuthEnabled: boolean
+  passkeysEnabled: boolean
   login: (username: string, password: string, rememberMe?: boolean) => Promise<void>
+  loginWithPasskey: (
+    challengeId: string,
+    credential: Record<string, unknown>,
+    rememberMe?: boolean
+  ) => Promise<void>
   logout: () => Promise<void>
   isLoading: boolean
 }
@@ -23,6 +30,7 @@ export const AuthContext = createContext<AuthContextType | undefined>(undefined)
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [isAuthEnabled, setIsAuthEnabled] = useState(false)
+  const [passkeysEnabled, setPasskeysEnabled] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const router = useRouter()
 
@@ -41,6 +49,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       try {
         const status = await getAuthStatus()
         setIsAuthEnabled(status.auth_enabled)
+        setPasskeysEnabled(Boolean(status.passkeys_enabled))
         if (typeof status.authenticated === "boolean") {
           setIsAuthenticated(status.authenticated)
         } else {
@@ -72,6 +81,21 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     }
   }
 
+  const loginWithPasskey = async (
+    challengeId: string,
+    credential: Record<string, unknown>,
+    rememberMe: boolean = false
+  ) => {
+    try {
+      await verifyPasskeyLogin(challengeId, credential, rememberMe)
+      setIsAuthenticated(true)
+      router.push("/")
+    } catch (error) {
+      console.error("Passkey login failed", error)
+      throw error
+    }
+  }
+
   const logout = async () => {
     try {
       await apiLogout()
@@ -84,7 +108,17 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   }
 
   return (
-    <AuthContext.Provider value={{ isAuthenticated, isAuthEnabled, login, logout, isLoading }}>
+    <AuthContext.Provider
+      value={{
+        isAuthenticated,
+        isAuthEnabled,
+        passkeysEnabled,
+        login,
+        loginWithPasskey,
+        logout,
+        isLoading,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   )

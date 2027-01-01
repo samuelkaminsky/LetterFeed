@@ -340,18 +340,25 @@ def get_auth_status(
     token: str | None,
     db: Session,
 ) -> dict[str, bool]:
-    """Return whether auth is enabled and whether the current request is authenticated."""
+    """Return whether auth is enabled, authenticated, and whether passkeys are registered."""
+    from app.crud.passkeys import has_passkeys
+
     auth_creds = _get_auth_credentials(db)
     auth_enabled = bool(auth_creds.get("username") and auth_creds.get("password_hash"))
     if not auth_enabled:
         return {
             "auth_enabled": False,
             "authenticated": not bool(env_settings.production),
+            "passkeys_enabled": False,
         }
 
     effective_token = token if token is not None else request.cookies.get("authToken")
     authenticated = _verify_token_for_creds(effective_token, auth_creds) is not None
-    return {"auth_enabled": True, "authenticated": authenticated}
+    return {
+        "auth_enabled": True,
+        "authenticated": authenticated,
+        "passkeys_enabled": has_passkeys(db),
+    }
 
 
 def is_auth_enabled(db: Session = Depends(get_db)) -> bool:
